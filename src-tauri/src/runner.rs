@@ -45,7 +45,7 @@ pub struct Step {
 struct Live {
     state: InstanceState,
     stop: Option<oneshot::Sender<()>>,
-    /// Read from the instance's own output, so a dev server that picks its port still has a URL. Gone with the run.
+    /// The configured port or the port reported by the process. Gone with the run.
     port: Option<u16>,
 }
 
@@ -60,7 +60,8 @@ pub struct Hub {
     /// Port overrides by instance id (`project.id::app.id`), saved in `ports.json` in app data.
     ports: Mutex<HashMap<String, u16>>,
     ports_file: OnceLock<PathBuf>,
-    groups: Mutex<Vec<Group>>,
+    groups: Mutex<Option<Vec<Group>>>,
+    scan_lock: tokio::sync::Mutex<()>,
     live: Mutex<HashMap<String, Live>>,
     logs: Mutex<VecDeque<LogLine>>,
     last_level: Mutex<HashMap<String, Level>>,
@@ -93,7 +94,8 @@ impl Hub {
             ui_state_file: OnceLock::new(),
             ports: Mutex::new(HashMap::new()),
             ports_file: OnceLock::new(),
-            groups: Mutex::new(Vec::new()),
+            groups: Mutex::new(None),
+            scan_lock: tokio::sync::Mutex::new(()),
             live: Mutex::new(HashMap::new()),
             logs: Mutex::new(VecDeque::new()),
             last_level: Mutex::new(HashMap::new()),
@@ -105,11 +107,11 @@ impl Hub {
     }
 
     pub fn set_groups(&self, groups: Vec<Group>) {
-        *self.groups.lock().unwrap() = groups;
+        *self.groups.lock().unwrap() = Some(groups);
     }
 
     pub fn groups(&self) -> Vec<Group> {
-        self.groups.lock().unwrap().clone()
+        self.groups.lock().unwrap().clone().unwrap_or_default()
     }
 
     pub fn roots(&self) -> Vec<Root> {
@@ -221,7 +223,24 @@ impl Hub {
         Ok(next)
     }
 
-    pub async fn rescan(self: &Arc<Self>) -> Vec<Group> {
+    pub async fn ensure_scanned(&self) -> Vec<Group> {
+        if let Some(groups) = self.groups.lock().unwrap().clone() {
+            return groups;
+        }
+        let _scan = self.scan_lock.lock().await;
+        let cached = self.groups.lock().unwrap().clone();
+        match cached {
+            Some(groups) => groups,
+            None => self.scan_current_roots().await,
+        }
+    }
+
+    pub async fn rescan(&self) -> Vec<Group> {
+        let _scan = self.scan_lock.lock().await;
+        self.scan_current_roots().await
+    }
+
+    async fn scan_current_roots(&self) -> Vec<Group> {
         let configured = self.roots();
         let groups = tauri::async_runtime::spawn_blocking(move || scan_roots(&configured)).await.unwrap_or_default();
         self.set_groups(groups.clone());
@@ -235,7 +254,8 @@ impl Hub {
     /// Every worktree is tried; the ones git refused (modified files without `force`) come back in the report next to
     /// the ones that were removed, which `restore` can bring back.
     pub async fn conclude(self: &Arc<Self>, group_id: &str, force: bool) -> Result<worktree::Concluded, String> {
-        let group = self.groups.lock().unwrap().iter().find(|g| g.id == group_id).cloned().ok_or("unknown worktree")?;
+        let group = self.groups.lock().unwrap().as_deref().unwrap_or_default()
+            .iter().find(|g| g.id == group_id).cloned().ok_or("unknown worktree")?;
         if group.main {
             return Err("the main checkouts cannot be concluded".into());
         }
@@ -306,7 +326,7 @@ impl Hub {
         self.live.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.state.clone())).collect()
     }
 
-    /// The port each active instance was seen listening on, for instances that learn theirs.
+    /// The configured or reported port of each active instance.
     pub fn ports(&self) -> HashMap<String, u16> {
         self.live.lock().unwrap().iter().filter_map(|(k, v)| v.port.map(|p| (k.clone(), p))).collect()
     }
@@ -457,11 +477,15 @@ impl Hub {
         };
         let plan = launch_plan(Path::new(&project.path), &app)?;
         let (tx, rx) = oneshot::channel();
+        let port = app.port.filter(|_| app.mode == AppMode::Service && !app.learn_port);
         self.live
             .lock()
             .unwrap()
-            .insert(id.clone(), Live { state: InstanceState::Building, stop: Some(tx), port: None });
+            .insert(id.clone(), Live { state: InstanceState::Building, stop: Some(tx), port });
         self.set_state(&id, InstanceState::Building);
+        if port.is_some() {
+            (self.emit)(HubEvent::Port(PortEvent { id: id.clone(), port }));
+        }
         for holder in left_running {
             self.note(&id, format!("{holder} holds the port and cannot be stopped; starting anyway"));
         }
@@ -504,7 +528,7 @@ impl Hub {
 
     fn find_app(&self, project_id: &str, app_id: &str) -> Option<(Project, AppDef)> {
         let groups = self.groups.lock().unwrap();
-        groups.iter().flat_map(|g| &g.projects).find(|p| p.id == project_id).and_then(|p| {
+        groups.as_deref().unwrap_or_default().iter().flat_map(|g| &g.projects).find(|p| p.id == project_id).and_then(|p| {
             p.apps.iter().find(|a| a.id == app_id).map(|a| (p.clone(), a.clone()))
         })
     }
@@ -840,7 +864,7 @@ pub fn launch_plan(project: &Path, app: &AppDef) -> Result<Vec<Step>, String> {
                 cwd,
                 env: spec.env.clone(),
                 ready: if task { Vec::new() } else { spec.ready.clone() },
-                learn_port: app.learn_port && !task && app.port.is_none(),
+                learn_port: app.learn_port && !task,
                 checkout: project.to_path_buf(),
             })
         })
@@ -1074,6 +1098,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_consumers_share_the_scan_even_when_the_workspace_is_empty() {
+        let scans = Arc::new(AtomicU64::new(0));
+        let emitted = scans.clone();
+        let hub = Hub::new(Vec::new(), move |event| {
+            if matches!(event, HubEvent::Groups(_)) {
+                emitted.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let (desktop, mcp, reviews) = tokio::join!(hub.ensure_scanned(), hub.ensure_scanned(), hub.ensure_scanned());
+        assert!(desktop.is_empty() && mcp.is_empty() && reviews.is_empty());
+        assert_eq!(scans.load(Ordering::Relaxed), 1);
+        hub.rescan().await;
+        assert_eq!(scans.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
     async fn concluding_a_task_removes_its_worktrees_and_leaves_the_main_checkout() {
         use crate::testutil::{git, TempDir};
         let tmp = TempDir::new("conclude");
@@ -1278,7 +1318,7 @@ mod tests {
         app.learn_port = true;
         assert!(launch_plan(Path::new("C:/x"), &app).unwrap()[0].learn_port);
         app.port = Some(8080);
-        assert!(!launch_plan(Path::new("C:/x"), &app).unwrap()[0].learn_port, "a fixed port is not second-guessed");
+        assert!(launch_plan(Path::new("C:/x"), &app).unwrap()[0].learn_port, "a requested port can differ from the port the server chooses");
         app.port = None;
         app.mode = AppMode::Task;
         assert!(!launch_plan(Path::new("C:/x"), &app).unwrap()[0].learn_port, "a task serves nothing");

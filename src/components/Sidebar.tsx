@@ -323,7 +323,7 @@ function ProjectBlock({
                   project={p}
                   app={a}
                   state={snap.states[id]}
-                  port={a.port ?? snap.ports[id]}
+                  port={snap.ports[id] ?? a.port}
                   marked={snap.marked.includes(id)}
                   watched={snap.watched.includes(watchKey(p, a))}
                   pinned={snap.pins.apps.includes(id)}
@@ -533,7 +533,7 @@ function PinnedApps({
             project={p}
             app={a}
             state={snap.states[id]}
-            port={a.port ?? snap.ports[id]}
+            port={snap.ports[id] ?? a.port}
             marked={snap.marked.includes(id)}
             watched={snap.watched.includes(watchKey(p, a))}
             pinned

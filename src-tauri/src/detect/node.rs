@@ -155,7 +155,41 @@ pub fn package_name(manifest: &Value, folder: &str) -> String {
 }
 
 pub fn has_script(manifest: &Value, script: &str) -> bool {
-    manifest.get("scripts").and_then(|s| s.get(script)).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+    script_command(manifest, script).is_some()
+}
+
+fn script_command<'a>(manifest: &'a Value, script: &str) -> Option<&'a str> {
+    manifest.get("scripts")?.get(script)?.as_str().filter(|s| !s.trim().is_empty())
+}
+
+/// Literal ports on direct Vite and Next commands. Shell expressions and wrappers are learned from runtime output.
+fn command_port(command: &str, kind: &str) -> Option<u16> {
+    if command.contains(['"', '\'', '`', '$', '%', '&', '|', ';', '<', '>', '\n', '\r', '\\', '^']) {
+        return None;
+    }
+    let mut args = command.split_whitespace().peekable();
+    match (kind, args.next(), args.peek().copied()) {
+        ("vite", Some("vite"), None) => {}
+        ("vite", Some("vite"), Some("dev" | "serve" | "preview")) => { args.next(); }
+        ("vite", Some("vite"), Some(first)) if first.starts_with('-') => {}
+        ("next", Some("next"), Some("dev" | "start")) => { args.next(); }
+        _ => return None,
+    }
+    let mut port = None;
+    while let Some(arg) = args.next() {
+        let literal = match arg {
+            "--" => break,
+            "--port" => args.next(),
+            "-p" if kind == "next" => args.next(),
+            _ => arg.strip_prefix("--port=").or_else(|| arg.strip_prefix("-p=").filter(|_| kind == "next")),
+        };
+        if let Some(literal) = literal {
+            port = literal.parse::<u16>().ok().filter(|p| *p != 0);
+        } else if arg == "--port" || (kind == "next" && arg == "-p") {
+            return None;
+        }
+    }
+    port
 }
 
 /// The apps of one package. `rel_dir` is its folder relative to the project folder (empty for the folder itself),
@@ -169,16 +203,16 @@ pub fn apps(manifest: &Value, pm: Pm, rel_dir: &str, folder: &str) -> Vec<AppDef
         .map(|s| (*s, AppMode::Service))
         .chain(TASK_SCRIPTS.iter().map(|s| (*s, AppMode::Task)));
     listed
-        .filter(|(script, _)| has_script(manifest, script))
-        .map(|(script, mode)| {
+        .filter_map(|(script, mode)| {
+            let command = script_command(manifest, script)?;
             let service = mode == AppMode::Service;
-            AppDef {
+            Some(AppDef {
                 id: format!("{manifest_path}#{script}"),
                 name: format!("{package}:{script}"),
                 project: manifest_path.clone(),
                 kind: kind.into(),
                 mode,
-                port: None,
+                port: if service { command_port(command, kind) } else { None },
                 check_port: false,
                 learn_port: service,
                 steps: vec![StepSpec {
@@ -188,7 +222,7 @@ pub fn apps(manifest: &Value, pm: Pm, rel_dir: &str, folder: &str) -> Vec<AppDef
                     env: Default::default(),
                     ready: if service { READY.iter().map(|r| r.to_string()).collect() } else { Vec::new() },
                 }],
-            }
+            })
         })
         .collect()
 }
@@ -225,6 +259,32 @@ mod tests {
 
         let build = by_script(&apps, "build");
         assert_eq!((build.mode, build.learn_port, build.steps[0].ready.is_empty()), (AppMode::Task, false, true));
+    }
+
+    #[test]
+    fn direct_service_commands_report_literal_requested_ports() {
+        for (dependency, command, port) in [
+            ("vite", "vite --port 5173", Some(5173)),
+            ("vite", "vite preview --port=4173", Some(4173)),
+            ("next", "next dev -p 3001", Some(3001)),
+            ("next", "next start --port=3002", Some(3002)),
+            ("vite", "vite --port 1234 --port 4321", Some(4321)),
+            ("vite", "vite --port $PORT", None),
+            ("vite", "echo --port 1234 && vite", None),
+            ("vite", "vite -- --port 5173", None),
+            ("vite", "vite --port=0", None),
+            ("next", "next dev --port=65536", None),
+        ] {
+            let manifest = json!({
+                "scripts": {"dev": command, "build": command},
+                "devDependencies": {(dependency): "1"},
+            });
+            let found = apps(&manifest, Pm::Npm, "", "web");
+            let dev = by_script(&found, "dev");
+            assert_eq!(dev.port, port, "{command}");
+            assert!(dev.learn_port && !dev.check_port, "{command}");
+            assert_eq!(by_script(&found, "build").port, None, "{command}");
+        }
     }
 
     #[test]

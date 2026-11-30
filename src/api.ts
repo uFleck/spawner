@@ -268,7 +268,7 @@ export const rootName = (root: Pick<Root, "path" | "label">) =>
   root.label?.trim() || root.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || root.path;
 
 export const api = {
-  scan: () => invoke<Group[]>("scan"),
+  scan: (initial = false) => invoke<Group[]>("scan", { initial }),
   /** The last scan's groups, without scanning again. */
   groups: () => invoke<Group[]>("groups"),
   getRoots: () => invoke<Root[]>("get_roots"),

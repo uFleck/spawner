@@ -558,10 +558,10 @@ export const actions = {
   },
   dismissProblem: (groupId: string) => set({ problems: without(snapshot.problems, groupId), dialog: null }),
   undoConclude,
-  async refresh() {
+  async refresh(initial = false) {
     set({ loading: true });
     try {
-      set({ groups: await api.scan(), loading: false, scanned: true, error: null });
+      set({ groups: await api.scan(initial), loading: false, scanned: true, error: null });
     } catch (e) {
       set({ loading: false, scanned: true });
       fail(e);
@@ -787,7 +787,7 @@ export async function initStore() {
   set({ settings: await api.getSettings().catch(() => snapshot.settings) });
   set({ startOnLogin: await api.getStartOnLogin().catch(() => snapshot.startOnLogin) });
   set({ watched: await api.getWatched().catch(() => []) });
-  await actions.refresh();
+  await actions.refresh(true);
   const states = await api.instanceStates();
   const now = Date.now();
   set({

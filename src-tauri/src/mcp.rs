@@ -30,7 +30,7 @@ const FAILED_LINES: usize = 10;
 
 const INSTRUCTIONS: &str = "Spawner runs and tracks the user's apps across the folders the user added to it, and the git worktrees in them. \
 Use these tools instead of running dev servers or builds in a terminal, so the user sees every process and log in the Spawner window. \
-Call hub_list_apps first. Select an app by `app` (plus `worktree` or `repo` when the name is ambiguous), by `path` (your working directory), or by `instance`. \
+If you know the app, select it directly by `app` and `path` (your working directory), or by `instance`. To discover apps, call hub_list_apps with `path` or `worktree`. Use `summary: true` if you only need worktree IDs. \
 hub_start waits until a service is running, or a task has finished, or it has failed, and returns the log lines from that run. Use hub_logs with `since_seq` to poll for new output. \
 The user also saves groups of apps as presets: hub_list_presets shows them, and hub_start_preset runs one in a worktree. \
 A worktree can also have a stack (its committed spawner.stack.json, with per-checkout port overrides): hub_get_stack shows it, hub_set_port moves one app's port, hub_start_stack runs the whole stack at once with the ports linked through its env, and hub_stop_stack stops it.";
@@ -173,9 +173,11 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "hub_list_apps",
-            "description": "List every runnable app Hub found, grouped as worktree > project (repo) > app, with kind (the technology and how it launches), mode, state, port, url and instance id. A dev server that picks its own port (Vite, Next, Tauri) has no port until it is running and has printed its URL; then port and url show it. mode is \"service\" for something that keeps running until stopped, or \"task\" for a command that runs to its end and reports an exit code. A group is a task worktree, the main checkouts, or a folder the user added (root_path). Call this first.",
+            "description": "List apps with names, states, ports, URLs and instance IDs. Pass path, worktree, or only_active to keep the response small. Use summary for worktree IDs. Without filters this returns the full inventory.",
             "inputSchema": {"type": "object", "properties": {
                 "worktree": {"type": "string", "description": "Only this worktree id."},
+                "path": {"type": "string", "description": "List apps in the checkout containing this directory, or in checkouts under it."},
+                "summary": {"type": "boolean", "description": "Return only worktree IDs, labels and app counts when unfiltered."},
                 "only_active": {"type": "boolean", "description": "Only apps that are building, starting or running."},
                 "rescan": {"type": "boolean", "description": "Rescan the disk first, for a worktree created a moment ago."}
             }}
@@ -313,6 +315,8 @@ struct StartArgs {
 #[derive(Deserialize, Default)]
 struct ListArgs {
     worktree: Option<String>,
+    path: Option<String>,
+    summary: Option<bool>,
     only_active: Option<bool>,
     rescan: Option<bool>,
 }
@@ -421,6 +425,13 @@ fn norm_path(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
+fn related_paths(a: &str, b: &str) -> bool {
+    fn within(path: &str, folder: &str) -> bool {
+        path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+    within(a, b) || within(b, a)
+}
+
 fn matching(groups: &[Group], t: &Target) -> Vec<Hit> {
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
     let path = t.path.as_deref().map(norm_path);
@@ -437,14 +448,21 @@ fn matching(groups: &[Group], t: &Target) -> Vec<Hit> {
         .filter(|h| {
             path.as_deref().is_none_or(|p| {
                 let project = norm_path(&h.project_path);
-                p.starts_with(&project) || project.starts_with(p)
+                related_paths(p, &project)
             })
         })
         .collect()
 }
 
 fn describe_hits(hits: &[Hit]) -> String {
-    hits.iter().map(|h| format!("  {} (repo {}, instance {})", h.label(), h.repo, h.instance)).collect::<Vec<_>>().join("\n")
+    const LIMIT: usize = 12;
+    let mut rows: Vec<_> = hits.iter().take(LIMIT).map(|h| {
+        format!("  {} (repo {}, instance {})", h.label(), h.repo, h.instance)
+    }).collect();
+    if hits.len() > LIMIT {
+        rows.push(format!("  … {} more matches", hits.len() - LIMIT));
+    }
+    rows.join("\n")
 }
 
 #[derive(Debug)]
@@ -469,7 +487,7 @@ async fn resolve(hub: &Arc<Hub>, t: &Target) -> Result<Hit, String> {
     if t.is_empty() {
         return Err("name an app: give app (and worktree or repo), path, or instance. hub_list_apps shows them.".into());
     }
-    let mut groups = hub.groups();
+    let mut groups = hub.ensure_scanned().await;
     for attempt in 0..2 {
         match pick(&groups, t) {
             Ok(hit) => return Ok(hit),
@@ -478,11 +496,7 @@ async fn resolve(hub: &Arc<Hub>, t: &Target) -> Result<Hit, String> {
             Err(Miss::Nothing) => {}
         }
     }
-    let known = all_hits(&groups);
-    Err(format!(
-        "no app matches {t:?}. Known apps:\n{}",
-        if known.is_empty() { "  (no runnable apps found)".into() } else { describe_hits(&known) }
-    ))
+    Err(format!("no app matches {t:?}. Use hub_list_apps with path or worktree to see available apps."))
 }
 
 struct Out {
@@ -511,9 +525,9 @@ fn kind(s: Option<&InstanceState>) -> &'static str {
     }
 }
 
-/// The port to show for an app: the fixed one from its definition, else the one its running instance printed.
-fn shown_port(app: &AppDef, learned: Option<u16>) -> Option<u16> {
-    app.port.or(learned)
+/// The running instance's port takes precedence over the port found during discovery.
+fn shown_port(app: &AppDef, live: Option<u16>) -> Option<u16> {
+    live.or(app.port)
 }
 
 fn list_json(
@@ -522,7 +536,9 @@ fn list_json(
     ports: &HashMap<String, u16>,
     worktree: Option<&str>,
     only_active: bool,
+    path: Option<&str>,
 ) -> Value {
+    let path = path.map(norm_path);
     let worktrees: Vec<Value> = groups
         .iter()
         .filter(|g| worktree.is_none_or(|w| w.eq_ignore_ascii_case(&g.id) || w.eq_ignore_ascii_case(&g.label)))
@@ -530,6 +546,7 @@ fn list_json(
             let projects: Vec<Value> = g
                 .projects
                 .iter()
+                .filter(|p| path.as_deref().is_none_or(|path| related_paths(path, &norm_path(&p.path))))
                 .filter_map(|p| {
                     let apps: Vec<Value> = p
                         .apps
@@ -561,6 +578,13 @@ fn list_json(
         })
         .collect();
     json!({"worktrees": worktrees})
+}
+
+fn worktree_summary(groups: &[Group]) -> Value {
+    let worktrees: Vec<_> = groups.iter().map(|g| {
+        json!({"worktree": g.id, "label": g.label, "app_count": g.projects.iter().map(|p| p.apps.len()).sum::<usize>()})
+    }).collect();
+    json!({"worktrees": worktrees, "hint": "Use path or worktree for app details."})
 }
 
 fn clock(ts: u64) -> String {
@@ -760,10 +784,7 @@ async fn preset_and_target(hub: &Arc<Hub>, a: &PresetArgs) -> Result<(Preset, St
         let names = presets.iter().map(|p| format!("  {}", p.name)).collect::<Vec<_>>().join("\n");
         return Err(format!("no preset matches {wanted:?}. Presets:\n{names}"));
     };
-    let mut groups = hub.groups();
-    if groups.is_empty() {
-        groups = hub.rescan().await;
-    }
+    let groups = hub.ensure_scanned().await;
     let target = match a.worktree.as_deref() {
         Some(w) if w.eq_ignore_ascii_case(MAIN) => MAIN.to_string(),
         Some(w) => task_worktree(&groups, w).ok_or_else(|| {
@@ -851,10 +872,7 @@ fn presets_json(hub: &Hub, presets: &[Preset], groups: &[Group]) -> Value {
 /// The stack tools: a worktree's `spawner.stack.json` resolved, run and stopped. They share `crate::stack` with the
 /// Tauri commands, so an agent and the window see the same stack.
 async fn stack_worktree(hub: &Arc<Hub>, wanted: Option<&str>) -> Result<(Group, Vec<Group>), String> {
-    let mut groups = hub.groups();
-    if groups.is_empty() {
-        groups = hub.rescan().await;
-    }
+    let groups = hub.ensure_scanned().await;
     let wanted = wanted.map(str::trim).filter(|w| !w.is_empty()).ok_or("name a worktree: hub_list_apps shows them.")?;
     match crate::stack::find_group(&groups, wanted) {
         Some(group) => Ok((group.clone(), groups)),
@@ -1027,9 +1045,16 @@ async fn call_tool(hub: &Arc<Hub>, params: &Value) -> Result<Value, (i32, String
     let out = match name {
         "hub_list_apps" => {
             let a: ListArgs = serde_json::from_value(args).map_err(invalid)?;
-            let groups = if a.rescan.unwrap_or(false) || hub.groups().is_empty() { hub.rescan().await } else { hub.groups() };
-            let value = list_json(&groups, &hub.states(), &hub.ports(), a.worktree.as_deref(), a.only_active.unwrap_or(false));
-            ok(serde_json::to_string_pretty(&value).unwrap_or_default())
+            let groups = if a.rescan.unwrap_or(false) { hub.rescan().await } else { hub.ensure_scanned().await };
+            let worktree = a.worktree.as_deref().map(str::trim).filter(|w| !w.is_empty());
+            let path = a.path.as_deref().map(str::trim).filter(|p| !p.is_empty());
+            let only_active = a.only_active.unwrap_or(false);
+            let value = if a.summary.unwrap_or(false) && worktree.is_none() && path.is_none() && !only_active {
+                worktree_summary(&groups)
+            } else {
+                list_json(&groups, &hub.states(), &hub.ports(), worktree, only_active, path)
+            };
+            ok(value.to_string())
         }
         "hub_start" | "hub_restart" => {
             let a: StartArgs = serde_json::from_value(args).map_err(invalid)?;
@@ -1073,7 +1098,7 @@ async fn call_tool(hub: &Arc<Hub>, params: &Value) -> Result<Value, (i32, String
         "hub_list_presets" => match saved_presets(hub) {
             Err(e) => ok(e),
             Ok(presets) => {
-                let groups = if hub.groups().is_empty() { hub.rescan().await } else { hub.groups() };
+                let groups = hub.ensure_scanned().await;
                 ok(serde_json::to_string_pretty(&presets_json(hub, &presets, &groups)).unwrap_or_default())
             }
         },
@@ -1334,7 +1359,16 @@ mod tests {
         }
 
         let list = rpc_over_tcp(addr, "127.0.0.1", r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hub_list_apps","arguments":{}}}"#).await;
-        assert!(list.contains("PAYMENT-9986") && list.contains("Account.App"), "{list}");
+        assert!(list.contains("PAYMENT-9986") && list.contains("Account.App") && list.contains("Bill.API"), "{list}");
+
+        let scoped = rpc_over_tcp(addr, "127.0.0.1", r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hub_list_apps","arguments":{"path":"c:\\dev\\PAYMENT-9986\\account\\src"}}}"#).await;
+        assert!(scoped.contains("Account.App") && !scoped.contains("Bill.API"), "{scoped}");
+
+        let unrelated = rpc_over_tcp(addr, "127.0.0.1", r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hub_list_apps","arguments":{"path":"C:/dev/PAYMENT-9986/account-other"}}}"#).await;
+        assert!(!unrelated.contains("Account.App"), "{unrelated}");
+
+        let summary = rpc_over_tcp(addr, "127.0.0.1", r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"hub_list_apps","arguments":{"summary":true}}}"#).await;
+        assert!(summary.contains("PAYMENT-9986") && !summary.contains("Account.App"), "{summary}");
 
         let forbidden = rpc_over_tcp(addr, "evil.example", r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#).await;
         assert!(forbidden.starts_with("HTTP/1.1 403"), "{forbidden}");
@@ -1458,27 +1492,28 @@ mod tests {
         task.mode = AppMode::Task;
         let project = Project { id: "p".into(), repo: "r".into(), path: "p".into(), branch: None, apps: vec![app("web"), task] };
         let group = Group { id: "g".into(), label: "g".into(), root: None, root_id: "r".into(), root_path: "r".into(), main: false, projects: vec![project] };
-        let json = list_json(&[group], &HashMap::new(), &HashMap::new(), None, false);
+        let json = list_json(&[group], &HashMap::new(), &HashMap::new(), None, false, None);
         let apps = &json["worktrees"][0]["projects"][0]["apps"];
         assert_eq!((apps[0]["kind"].as_str(), apps[0]["mode"].as_str()), (Some("dotnet-run"), Some("service")));
         assert_eq!((apps[1]["kind"].as_str(), apps[1]["mode"].as_str()), (Some("custom"), Some("task")));
     }
 
     #[test]
-    fn the_app_list_shows_a_learned_port_as_the_url_unless_the_app_has_a_fixed_one() {
+    fn the_app_list_prefers_the_live_port_to_the_detected_port() {
         let mut dev = app("dev");
         dev.learn_port = true;
-        let mut fixed = app("fixed");
-        fixed.port = Some(7398);
-        let project = Project { id: "p".into(), repo: "r".into(), path: "p".into(), branch: None, apps: vec![dev.clone(), fixed.clone()] };
+        let mut inferred = app("inferred");
+        inferred.port = Some(7398);
+        let project = Project { id: "p".into(), repo: "r".into(), path: "p".into(), branch: None, apps: vec![dev.clone(), inferred.clone()] };
         let group = Group { id: "g".into(), label: "g".into(), root: None, root_id: "r".into(), root_path: "r".into(), main: false, projects: vec![project] };
-        let learned = HashMap::from([(instance_id("p", &dev.id), 5173), (instance_id("p", &fixed.id), 9999)]);
-        let json = list_json(std::slice::from_ref(&group), &HashMap::new(), &learned, None, false);
+        let learned = HashMap::from([(instance_id("p", &dev.id), 5173), (instance_id("p", &inferred.id), 9999)]);
+        let json = list_json(std::slice::from_ref(&group), &HashMap::new(), &learned, None, false, None);
         let apps = &json["worktrees"][0]["projects"][0]["apps"];
         assert_eq!((apps[0]["port"].as_u64(), apps[0]["url"].as_str()), (Some(5173), Some("http://localhost:5173")));
-        assert_eq!((apps[1]["port"].as_u64(), apps[1]["url"].as_str()), (Some(7398), Some("http://localhost:7398")), "the fixed port wins");
-        let none = list_json(&[group], &HashMap::new(), &HashMap::new(), None, false);
+        assert_eq!((apps[1]["port"].as_u64(), apps[1]["url"].as_str()), (Some(9999), Some("http://localhost:9999")));
+        let none = list_json(&[group], &HashMap::new(), &HashMap::new(), None, false, None);
         assert_eq!(none["worktrees"][0]["projects"][0]["apps"][0]["url"], Value::Null);
+        assert_eq!(none["worktrees"][0]["projects"][0]["apps"][1]["port"], 7398);
     }
 
     #[tokio::test]
