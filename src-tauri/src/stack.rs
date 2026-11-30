@@ -5,7 +5,7 @@
 //! `ports.json` (never in a repo), so two worktrees of one repo can run side by side. A manifest entry may carry
 //! `env` with `{port}`/`{port:Other app}` placeholders, so moving one app's port moves the URL the others call it on.
 
-use crate::model::{AppDef, AppMode, Group, InstanceState, Project, instance_id};
+use crate::model::{AppDef, AppMode, Group, InstanceState, Program, Project, instance_id};
 use crate::runner::Hub;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -257,8 +257,8 @@ pub fn apply_port(app: &mut AppDef, port: u16, scheme: &str) -> Result<(), Strin
     let flag: Vec<String> = match app.kind.as_str() {
         "iis-express" => Vec::new(),
         "dotnet-run" => vec!["--".into(), "--urls".into(), format!("{}://localhost:{port}", scheme_name(Some(scheme)))],
-        "vite" => vec!["--".into(), "--port".into(), port.to_string(), "--strictPort".into()],
-        "next" => vec!["--".into(), "-p".into(), port.to_string()],
+        "vite" => vec!["--port".into(), port.to_string(), "--strictPort".into()],
+        "next" => vec!["--port".into(), port.to_string()],
         // A Node app that reads PORT picks it up from the environment; npm itself passes it on.
         _ => {
             for step in &mut app.steps {
@@ -271,6 +271,9 @@ pub fn apply_port(app: &mut AppDef, port: u16, scheme: &str) -> Result<(), Strin
     app.check_port = true;
     app.learn_port = false;
     if let (Some(step), false) = (app.steps.last_mut(), flag.is_empty()) {
+        if matches!(app.kind.as_str(), "vite" | "next") && step.program == Program::path("npm") {
+            step.args.push("--".into());
+        }
         step.args.extend(flag);
     }
     Ok(())
@@ -383,7 +386,7 @@ fn env_for_start(app: &StackAppOut, cwd: &str, ports: &[(String, String, Option<
 /// Starts the selected apps of a worktree's stack concurrently and waits up to `wait` for each to be running (a
 /// service) or finished (a task). One app's failure never blocks the others: it comes back in that app's `Run`.
 pub async fn start(hub: &Arc<Hub>, worktree: &str, only: Option<Vec<String>>, wait: Duration) -> Result<Vec<Run>, String> {
-    let groups = groups_of(hub).await;
+    let groups = hub.ensure_scanned().await;
     let resolved = resolve(&groups, worktree, &hub.port_overrides())?;
     if resolved.source.is_none() {
         return Err("no spawner.stack.json: use write_stack or add one".into());
@@ -475,7 +478,7 @@ pub async fn start(hub: &Arc<Hub>, worktree: &str, only: Option<Vec<String>>, wa
 /// Stops the service apps of a worktree's stack. `keep_shared` leaves the ones that run from a main checkout alone,
 /// because another worktree may still be using them.
 pub async fn stop(hub: &Arc<Hub>, worktree: &str, keep_shared: bool) -> Result<Vec<Stop>, String> {
-    let groups = groups_of(hub).await;
+    let groups = hub.ensure_scanned().await;
     let resolved = resolve(&groups, worktree, &hub.port_overrides())?;
     if resolved.source.is_none() {
         return Err("no spawner.stack.json: use write_stack or add one".into());
@@ -509,12 +512,6 @@ pub async fn stop(hub: &Arc<Hub>, worktree: &str, keep_shared: bool) -> Result<V
         }
     }
     Ok(out)
-}
-
-/// The scan, with a fresh one when Spawner has not scanned yet (an MCP call can arrive first).
-async fn groups_of(hub: &Arc<Hub>) -> Vec<Group> {
-    let groups = hub.groups();
-    if groups.is_empty() { hub.rescan().await } else { groups }
 }
 
 /// The app as it is in the scan: a stack copy is configured from it, so nothing a start changes is kept.
@@ -728,7 +725,7 @@ fn detected(group: &Group) -> Vec<StackAppOut> {
 mod tests {
     use super::*;
     use crate::detect::dotnet::{self, Flavor};
-    use crate::model::{Program, StepSpec};
+    use crate::model::StepSpec;
     use crate::testutil::{app, TempDir};
 
     fn project(path: &str, repo: &str, apps: Vec<AppDef>) -> Project {
@@ -919,7 +916,12 @@ mod tests {
 
         let mut app = node_app("web:start", "next", None);
         apply_port(&mut app, 3000, "http").unwrap();
-        assert_eq!(step_args(&app), ["run", "dev", "--", "-p", "3000"]);
+        assert_eq!(step_args(&app), ["run", "dev", "--", "--port", "3000"]);
+
+        let mut app = node_app("web:dev", "vite", Some(5173));
+        app.steps[0].program = Program::path("pnpm");
+        apply_port(&mut app, 5174, "http").unwrap();
+        assert_eq!(step_args(&app), ["run", "dev", "--port", "5174", "--strictPort"]);
 
         for kind in ["react", "node"] {
             let mut app = node_app("api:start", kind, None);

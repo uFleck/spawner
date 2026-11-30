@@ -15,7 +15,7 @@ The sidebar is organized as **worktree > projects > apps**. A worktree is one un
 
 In a Tauri app, `dev` is the web front end alone and `tauri dev` is the whole desktop app; both use the same dev server port, so run one at a time. `src-tauri` is claimed by the Tauri detector and is not scanned further. The walk skips `bin`, `obj`, `node_modules`, `dist`, `build`, `target`, `.next`, `.turbo`, `.venv` and similar (`packages` too, unless its parent has a `package.json`).
 
-Services that pick their own port (Node and Tauri apps) get it from their output: the first `http(s)://localhost|127.0.0.1|[::1]|0.0.0.0:PORT` URL they print is shown in the sidebar and returned as `url` by the MCP tools. It is forgotten when the app stops. A Node service is "running" when its output matches one of the ready patterns (`Local:`, `ready in`, `listening on`, `compiled successfully`, `started server on`, `Server running`, ...); a `start` script that prints none of them stays "starting" until stopped.
+Spawner reads literal port flags in direct Vite and Next.js scripts, such as `vite --port 5173` or `next dev -p 3001`. For Node and Tauri services that choose their port, the first local HTTP or HTTPS URL in the output provides the live port. The sidebar and MCP tools use the live port until the service stops. A Node service stays "starting" until its output matches a ready pattern such as `Local:`, `ready in`, or `listening on`.
 
 ### Adding a technology
 
@@ -142,7 +142,7 @@ The status bar shows the port, and clicking it opens the setup guide. The guide 
 
 | Tool | What it does |
 | --- | --- |
-| `hub_list_apps` | Worktree > project > app tree with state, port and instance id, and the folder (`root_path`) each group came from. `rescan` re-reads the disk. |
+| `hub_list_apps` | App inventory. Pass `path`, `worktree`, or `only_active: true` to scope app details. Use `summary: true` on its own for worktree IDs, labels, and app counts. Set `rescan: true` to refresh discovery first. |
 | `hub_start` | Builds and starts an app, waits for running or failed, and returns the log lines from that run. |
 | `hub_stop` | Stops the app and its process tree, waits for exit. |
 | `hub_restart` | Stop if active, then start. |

@@ -133,14 +133,14 @@ function StackRow({
             </a>
             <span
               className={`tag${override ? " ov" : ""}`}
-              title={override ? `Override for ${label}, kept by Spawner. Repo default: ${app.defaultPort ?? "none"}` : "Repo default, from spawner.stack.json"}
+              title={override ? `Override for ${label}, kept by Spawner. Repo default: ${app.defaultPort ?? "none"}` : app.portSource === "detected" ? "Port detected from the project" : "Repo default, from spawner.stack.json"}
             >
-              {override ? "override" : "default"}
+              {override ? "override" : app.portSource === "detected" ? "detected" : "default"}
             </span>
           </>
         ) : (
           <span className="port none" title={app.portSettable ? "The app picks its own port when it starts" : `A ${app.kind} app cannot take a port`}>
-            {app.portSettable ? "port at start" : "no port"}
+            {app.portSettable ? "auto" : "no port"}
           </span>
         )}
         <IconButton

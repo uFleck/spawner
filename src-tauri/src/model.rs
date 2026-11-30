@@ -62,8 +62,7 @@ pub struct AppDef {
     pub port: Option<u16>,
     /// Refuse to start while something already listens on `port`.
     pub check_port: bool,
-    /// The port is not known up front (a dev server picks its own): read it from the first local URL the running
-    /// service prints, and show that. Only meaningful for a service without a fixed `port`.
+    /// Read the actual port from the first local URL the service prints. It may differ from a requested port.
     pub learn_port: bool,
     pub steps: Vec<StepSpec>,
 }

@@ -78,8 +78,8 @@ struct McpInfo {
 type McpState = Arc<Mutex<McpInfo>>;
 
 #[tauri::command]
-async fn scan(hub: State<'_, Arc<Hub>>) -> Result<Vec<Group>, String> {
-    Ok(hub.inner().rescan().await)
+async fn scan(hub: State<'_, Arc<Hub>>, initial: Option<bool>) -> Result<Vec<Group>, String> {
+    Ok(if initial.unwrap_or(false) { hub.ensure_scanned().await } else { hub.rescan().await })
 }
 
 #[tauri::command]
@@ -259,7 +259,7 @@ fn logs_since(hub: State<'_, Arc<Hub>>, since: u64) -> Vec<LogLine> {
 /// service apps when it has none.
 #[tauri::command]
 async fn stack(hub: State<'_, Arc<Hub>>, worktree: String) -> Result<stack::StackOut, String> {
-    scanned(hub.inner()).await;
+    hub.ensure_scanned().await;
     stack::current(hub.inner(), &worktree)
 }
 
@@ -267,15 +267,8 @@ async fn stack(hub: State<'_, Arc<Hub>>, worktree: String) -> Result<stack::Stac
 /// the ones ticked on the card.
 #[tauri::command]
 async fn write_stack(hub: State<'_, Arc<Hub>>, worktree: String, apps: Option<Vec<String>>) -> Result<stack::StackOut, String> {
-    scanned(hub.inner()).await;
+    hub.ensure_scanned().await;
     stack::write(hub.inner(), &worktree, apps.as_deref())
-}
-
-/// The last scan, with a fresh one when Spawner has not scanned yet: a call can arrive before the first scan ends.
-async fn scanned(hub: &Arc<Hub>) {
-    if hub.groups().is_empty() {
-        hub.rescan().await;
-    }
 }
 
 #[tauri::command]
@@ -303,8 +296,7 @@ async fn stop_stack(hub: State<'_, Arc<Hub>>, worktree: String, keep_shared: Opt
 /// The open PRs of every repo in the scan, for the rail's "In review" section. Read-only, and cached per repo.
 #[tauri::command]
 async fn open_prs(hub: State<'_, Arc<Hub>>, force: Option<bool>) -> Result<review::PrFeed, String> {
-    scanned(hub.inner()).await;
-    let checkouts = review::checkouts(&hub.groups());
+    let checkouts = review::checkouts(&hub.ensure_scanned().await);
     let force = force.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || review::open_prs(&checkouts, force)).await.map_err(|e| e.to_string())
 }
@@ -474,7 +466,7 @@ pub fn run() {
                     Err(e) => McpInfo { url: None, error: Some(e), port_changed: false },
                 };
                 *mcp_state.lock().unwrap() = info;
-                hub.rescan().await;
+                hub.ensure_scanned().await;
             });
             Ok(())
         })

@@ -20,7 +20,33 @@ pub struct Found {
 
 /// Scans every root and lays the result out as groups, in root order.
 pub fn scan_roots(configured: &[Root]) -> Vec<Group> {
-    build_groups(configured.iter().map(|r| (r.clone(), scan_root(Path::new(&r.path)))).collect())
+    let mut per_root: Vec<_> = configured.iter().map(|r| (r.clone(), scan_root(Path::new(&r.path)))).collect();
+    let mut checkouts: Vec<_> = per_root.iter_mut().flat_map(|(root, found)| {
+        found.iter_mut().map(|checkout| {
+            let shallow = checkout.loose && checkout.path == Path::new(&root.path);
+            (checkout, shallow)
+        })
+    }).collect();
+    // Independent filesystem walks can overlap, with a bounded number of workers even for large workspaces.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let chunk_size = checkouts.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        for chunk in checkouts.chunks_mut(chunk_size) {
+            scope.spawn(move || {
+                for (checkout, shallow) in chunk {
+                    checkout.apps = if *shallow {
+                        discover_apps_in(&checkout.path, 0)
+                    } else {
+                        discover_apps(&checkout.path)
+                    };
+                }
+            });
+        }
+    });
+    for (_, found) in &mut per_root {
+        found.retain(|f| !f.apps.is_empty());
+    }
+    build_groups(per_root)
 }
 
 /// What one root contains:
@@ -34,18 +60,12 @@ fn scan_root(root: &Path) -> Vec<Found> {
     if !root.is_dir() {
         return Vec::new();
     }
-    let mut found = if is_git(root) && !holds_checkouts(root) { scan_repo(root, &mut HashSet::new()) } else { scan_folder(root) };
-    let mut seen = HashSet::new();
-    found.retain(|f| seen.insert(roots::key(&normalize(&f.path))));
-    found
+    if is_git(root) && !holds_checkouts(root) { scan_repo(root, &mut HashSet::new()) } else { scan_folder(root) }
 }
 
 fn scan_folder(root: &Path) -> Vec<Found> {
     let mut found = Vec::new();
-    let own = discover_apps_in(root, 0);
-    if !own.is_empty() {
-        found.push(loose_project(root, own));
-    }
+    found.push(loose_project(root));
     let Ok(entries) = std::fs::read_dir(root) else {
         return found;
     };
@@ -67,16 +87,13 @@ fn scan_folder(root: &Path) -> Vec<Found> {
         if name.starts_with('.') || skipped(root, &name) || holds_checkouts(&path) {
             continue;
         }
-        let apps = discover_apps(&path);
-        if !apps.is_empty() {
-            found.push(loose_project(&path, apps));
-        }
+        found.push(loose_project(&path));
     }
     found
 }
 
-fn loose_project(path: &Path, apps: Vec<AppDef>) -> Found {
-    Found { repo: roots::folder_name(&normalize(path)), path: path.to_path_buf(), branch: None, is_main: false, loose: true, apps }
+fn loose_project(path: &Path) -> Found {
+    Found { repo: roots::folder_name(&normalize(path)), path: path.to_path_buf(), branch: None, is_main: false, loose: true, apps: Vec::new() }
 }
 
 /// `.git` is a directory in a repo and a file in a linked worktree.
@@ -105,13 +122,12 @@ fn scan_repo(path: &Path, covered: &mut HashSet<String>) -> Vec<Found> {
         .filter(|w| w.path.is_dir())
         .map(|w| Found {
             repo: name.clone(),
-            apps: discover_apps(&w.path),
+            apps: Vec::new(),
             path: w.path,
             branch: w.branch,
             is_main: w.is_main,
             loose: false,
         })
-        .filter(|f| !f.apps.is_empty())
         .collect()
 }
 
