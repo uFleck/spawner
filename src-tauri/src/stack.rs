@@ -1091,15 +1091,6 @@ fn detected(group: &Group, overrides: &HashMap<String, u16>) -> Vec<StackAppOut>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn resolve(groups: &[Group], id: &str, overrides: &HashMap<String, u16>) -> Result<StackOut, String> {
-        super::resolve(groups, id, overrides, &StoredStacks::default())
-    }
-
-    fn scheme_of(groups: &[Group], project: &Project, app_id: &str) -> Option<String> {
-        super::scheme_of(groups, &StoredStacks::default(), project, app_id)
-    }
-
     use crate::detect::dotnet::{self, Flavor};
     use crate::model::StepSpec;
     use crate::testutil::{app, TempDir};
@@ -1130,6 +1121,17 @@ mod tests {
 
     fn parsed(text: &str) -> StackFile {
         parse(text).unwrap_or_else(|e| panic!("{text} should parse: {e}"))
+    }
+
+    fn resolve_mem(groups: &[Group], worktree: &str, overrides: &HashMap<String, u16>) -> Result<StackOut, String> {
+        let stacks = StoredStacks::default();
+        resolve(groups, worktree, overrides, &stacks)
+    }
+
+    fn app_with_id(mut def: AppDef, id: &str, name: &str) -> AppDef {
+        def.id = id.into();
+        def.name = name.into();
+        def
     }
 
     #[test]
@@ -1181,19 +1183,26 @@ mod tests {
         let tmp = TempDir::new("stack-resolve");
         tmp.file(
             "dev/PAYMENT-10138/account/spawner.stack.json",
-            r#"{"name":"Account + Bill","apps":[{"repo":"account","app":"acme.account.admin.server","port":5104,"scheme":"https"},{"repo":"bill","app":"Acme.Bill.API"},{"repo":"shop","app":"Shop"}]}"#,
+            r#"{"name":"Account + Bill","apps":[{"repo":"account","app":"acme.account.admin.server","port":5104,"scheme":"https"},{"repo":"bill","app":"Acme.Bill.API"},{"repo":"shop","app":"Shop"}],"open":["Acme.Account.Admin.Server"]}"#,
         );
         let mut groups = worktree_and_main();
         groups[0].projects[0].path = tmp.path().join("dev/PAYMENT-10138/account").to_string_lossy().replace('\\', "/");
         groups[1].projects[0].path = tmp.path().join("dev/account").to_string_lossy().replace('\\', "/");
 
-        let out = resolve(&groups, "payment-10138", &HashMap::new()).unwrap();
+        let out = resolve_mem(&groups, "payment-10138", &HashMap::new()).unwrap();
         assert_eq!(out.worktree, "PAYMENT-10138");
         assert_eq!(out.name.as_deref(), Some("Account + Bill"), "the file's name, matched case-insensitively on the worktree");
         let source = out.source.clone().expect("a source");
-        assert_eq!(source.repo, "account");
+        assert_eq!((source.kind.as_str(), source.repo.as_str()), ("manifest", "account"));
         assert!(source.file.ends_with("spawner.stack.json") && Path::new(&source.file).is_absolute());
         assert!(!source.committed, "the temp folder is not a git checkout");
+        assert!(source.reuse_project_id.is_none());
+        assert_eq!(out.open, ["Acme.Account.Admin.Server"]);
+        let definition = out.definition.as_ref().expect("the raw editable definition rides along");
+        assert_eq!(definition.name.as_deref(), Some("Account + Bill"));
+        assert_eq!(definition.apps.len(), 3);
+        assert_eq!((definition.apps[0].repo.as_str(), definition.apps[0].app.as_str()), ("account", "acme.account.admin.server"));
+        assert_eq!(definition.open, ["Acme.Account.Admin.Server"]);
 
         let account = &out.apps[0];
         assert_eq!((account.checkout.as_str(), account.shared), ("worktree", false));
@@ -1224,13 +1233,13 @@ mod tests {
         let id = instance_id(&groups[0].projects[0].id, "Acme.Account.Admin.Server.csproj");
         let overrides = HashMap::from([(id.clone(), 5121u16)]);
 
-        let out = resolve(&groups, "PAYMENT-10138", &overrides).unwrap();
+        let out = resolve_mem(&groups, "PAYMENT-10138", &overrides).unwrap();
         let app = &out.apps[0];
         assert_eq!((app.port, app.port_source.as_str(), app.default_port), (Some(5121), "worktree", Some(5104)));
         assert_eq!(app.url.as_deref(), Some("https://localhost:5121"), "the scheme still comes from the manifest");
         assert_eq!(out.apps[0].instance, id);
 
-        let out = resolve(&groups, "PAYMENT-10138", &HashMap::new()).unwrap();
+        let out = resolve_mem(&groups, "PAYMENT-10138", &HashMap::new()).unwrap();
         assert_eq!((out.apps[0].port, out.apps[0].port_source.as_str()), (Some(5104), "repo"));
     }
 
@@ -1241,21 +1250,31 @@ mod tests {
         task.mode = AppMode::Task;
         groups[0].projects[0].apps.push(task);
 
-        let out = resolve(&groups, "PAYMENT-10138", &HashMap::new()).unwrap();
-        assert!(out.source.is_none() && out.apps.is_empty());
+        let out = resolve_mem(&groups, "PAYMENT-10138", &HashMap::new()).unwrap();
+        assert!(out.source.is_none() && out.definition.is_none() && out.apps.is_empty());
         assert_eq!(out.detected.len(), 1, "a task is not part of a stack: {out:?}");
         assert_eq!(out.detected[0].app, "Acme.Account.Admin.Server");
         assert_eq!((out.detected[0].port, out.detected[0].port_source.as_str()), (Some(5100), "detected"));
         assert!(out.detected[0].port_settable, "an iis-express app takes a port");
+
+        let id = out.detected[0].instance.clone();
+        let overrides = HashMap::from([(id, 5110u16)]);
+        let out = resolve_mem(&groups, "PAYMENT-10138", &overrides).unwrap();
+        assert!(out.source.is_none());
+        assert_eq!(
+            (out.detected[0].port, out.detected[0].port_source.as_str(), out.detected[0].default_port),
+            (Some(5110), "worktree", Some(5100)),
+            "a detected app shows its saved port override and keeps the detected port as the default"
+        );
     }
 
     #[test]
     fn an_unknown_worktree_is_named_with_the_ones_there_are() {
         let groups = worktree_and_main();
-        let err = resolve(&groups, "nope", &HashMap::new()).unwrap_err();
+        let err = resolve_mem(&groups, "nope", &HashMap::new()).unwrap_err();
         assert!(err.contains("PAYMENT-10138") && err.contains("main"), "{err}");
-        assert_eq!(resolve(&groups, "MAIN", &HashMap::new()).unwrap().worktree, "main", "main is a worktree like any other");
-        assert_eq!(resolve(&groups, "main", &HashMap::new()).unwrap().apps.len(), 0, "no manifest in the main checkouts");
+        assert_eq!(resolve_mem(&groups, "MAIN", &HashMap::new()).unwrap().worktree, "main", "main is a worktree like any other");
+        assert_eq!(resolve_mem(&groups, "main", &HashMap::new()).unwrap().apps.len(), 0, "no manifest in the main checkouts");
     }
 
     #[test]
@@ -1265,7 +1284,7 @@ mod tests {
         let mut build = node_app("build", "vite", None);
         build.mode = AppMode::Task;
         let groups = vec![group("PAYMENT-1", false, vec![project(&tmp.path().join("account").to_string_lossy().replace('\\', "/"), "account", vec![build])])];
-        let out = resolve(&groups, "PAYMENT-1", &HashMap::new()).unwrap();
+        let out = resolve_mem(&groups, "PAYMENT-1", &HashMap::new()).unwrap();
         assert_eq!((out.apps[0].mode.as_str(), out.apps[0].port_settable), ("task", false));
         assert_eq!((out.apps[0].port, out.apps[0].port_source.as_str()), (None, "none"));
     }
@@ -1342,13 +1361,27 @@ mod tests {
     }
 
     #[test]
-    fn the_scheme_of_a_per_app_start_comes_from_the_manifest() {
+    fn the_scheme_of_a_per_app_start_comes_from_the_configured_stack() {
         let tmp = TempDir::new("stack-scheme");
         tmp.file("account/spawner.stack.json", r#"{"apps":[{"repo":"account","app":"Acme.Account.Admin.Server","scheme":"https"}]}"#);
         let path = tmp.path().join("account").to_string_lossy().replace('\\', "/");
         let groups = vec![group("PAYMENT-1", false, vec![project(&path, "account", vec![node_app("Acme.Account.Admin.Server", "dotnet-run", None)])])];
-        assert_eq!(scheme_of(&groups, &groups[0].projects[0], "Acme.Account.Admin.Server.csproj").as_deref(), Some("https"));
-        assert!(scheme_of(&groups, &groups[0].projects[0], "nope").is_none());
+        let stacks = StoredStacks::default();
+        assert_eq!(scheme_of(&groups, &stacks, &groups[0].projects[0], "Acme.Account.Admin.Server.csproj").as_deref(), Some("https"));
+        assert!(scheme_of(&groups, &stacks, &groups[0].projects[0], "nope").is_none());
+
+        // A locally saved stack wins over the manifest for per-app starts too.
+        let hub = Hub::new(Vec::new(), |_| {});
+        hub.set_groups(groups.clone());
+        save_local(
+            &hub,
+            "PAYMENT-1",
+            parsed(r#"{"apps":[{"repo":"account","app":"Acme.Account.Admin.Server","scheme":"http"}]}"#),
+            None,
+        )
+        .unwrap();
+        let stacks = hub.stacks();
+        assert_eq!(scheme_of(&groups, &stacks, &groups[0].projects[0], "Acme.Account.Admin.Server.csproj").as_deref(), Some("http"));
     }
 
     #[tokio::test]
@@ -1387,7 +1420,8 @@ mod tests {
         let hub = Hub::new(Vec::new(), |_| {});
         hub.set_groups(vec![group("PAYMENT-1", false, vec![project(&dir, "shop", vec![shop, job])])]);
 
-        let resolved = resolve(&hub.groups(), "PAYMENT-1", &HashMap::new()).unwrap();
+        let stacks = hub.stacks();
+        let resolved = resolve(&hub.groups(), "PAYMENT-1", &HashMap::new(), &stacks).unwrap();
         assert_eq!(resolved.apps.len(), 2, "Ghost is in no scan, so it is missing, not an app: {resolved:?}");
         assert_eq!(resolved.missing.len(), 1);
 
@@ -1445,6 +1479,8 @@ mod tests {
         assert!(err.contains("no saved stack"), "{err}");
         let err = stop(&hub, "PAYMENT-10138", true, None).await.unwrap_err();
         assert!(err.contains("no saved stack"), "{err}");
+        let err = stop(&hub, "PAYMENT-10138", true, Some(Vec::new())).await.unwrap_err();
+        assert!(err.contains("no saved stack"), "{err}");
     }
 
     #[tokio::test]
@@ -1483,28 +1519,51 @@ mod tests {
     }
 
     #[test]
-    fn write_is_refused_when_a_manifest_is_already_there() {
+    fn compatibility_save_stays_in_app_data() {
         let tmp = TempDir::new("stack-write");
-        tmp.file("shop/readme.txt", "");
-        let dir = tmp.path().join("shop").to_string_lossy().replace('\\', "/");
-        let mut web = node_app("Shop", "vite", None);
-        web.mode = AppMode::Service;
+        let dir = path_string(&tmp.dir("shop"));
         let hub = Hub::new(Vec::new(), |_| {});
-        hub.set_groups(vec![group("PAYMENT-1", false, vec![project(&dir, "shop", vec![web])])]);
-
-        let out = write(&hub, "PAYMENT-1", Some(&["Shop".to_string()])).unwrap();
-        assert_eq!(out.apps.len(), 1, "{out:?}");
+        hub.set_groups(vec![group("task", false, vec![project(&dir, "shop", vec![node_app("Shop", "vite", None)])])]);
+        let out = write(&hub, "task", Some(&["Shop".into()])).unwrap();
+        assert_eq!(out.source.unwrap().kind, "local");
         assert_eq!(out.apps[0].app, "Shop");
-        assert!(out.source.is_some_and(|s| !s.committed));
+        assert!(!Path::new(&dir).join(FILE).exists());
+    }
 
-        assert!(!tmp.path().join("shop").join(FILE).exists());
-        let written = out.definition.unwrap();
-        assert_eq!(written.name.as_deref(), Some("PAYMENT-1"));
-        assert_eq!((written.apps[0].repo.as_str(), written.apps[0].app.as_str()), ("shop", "Shop"));
+    #[test]
+    fn local_definition_reloads_with_environment_links_and_overrides() {
+        let tmp = TempDir::new("stack-local");
+        let manifest = tmp.file("shop/spawner.stack.json", r#"{"apps":[{"repo":"shop","app":"Shop"}]}"#);
+        let legacy = std::fs::read_to_string(&manifest).unwrap();
+        let dir = path_string(manifest.parent().unwrap());
+        let apps = vec![node_app("Shop", "node", None), node_app("Helper", "node", None)];
+        let groups = vec![group("task", false, vec![project(&dir, "shop", apps)])];
+        let hub = Hub::new(Vec::new(), |_| {});
+        let storage = tmp.path().join(STORED_FILE);
+        hub.persist_stacks_to(storage.clone());
+        hub.set_groups(groups.clone());
+        assert_eq!(current(&hub, "task").unwrap().source.unwrap().kind, "manifest");
 
-        tmp.file("shop/spawner.stack.json", &serde_json::to_string(&written).unwrap());
-        let err = write(&hub, "PAYMENT-1", None).unwrap_err();
-        assert!(err.contains("already exists"), "{err}");
+        let definition = parse(r#"{
+            "name":"Local Shop","open":["Shop"],"apps":[
+                {"repo":"shop","app":"Shop","port":48010,"scheme":"https","env":{"ApiUrl":"http://localhost:{port:Helper}"}},
+                {"repo":"shop","app":"Helper","port":48011}
+            ]
+        }"#).unwrap();
+        save_local(&hub, "task", definition.clone(), None).unwrap();
+        save_local(&hub, "task", definition.clone(), None).unwrap();
+        assert_eq!(std::fs::read_to_string(manifest).unwrap(), legacy);
+
+        let reloaded = Hub::new(Vec::new(), |_| {});
+        reloaded.persist_stacks_to(storage);
+        reloaded.set_groups(groups);
+        reloaded.set_port_override(&dir, "Helper.csproj", Some(48020)).unwrap();
+        let out = current(&reloaded, "task").unwrap();
+        assert_eq!(out.definition, Some(definition));
+        assert_eq!(out.source.unwrap().kind, "local");
+        assert_eq!(out.open, ["Shop"]);
+        assert_eq!(out.apps[0].url.as_deref(), Some("https://localhost:48010"));
+        assert_eq!(out.apps[0].env["ApiUrl"], "http://localhost:48020");
     }
 
     fn git_repo(tmp: &TempDir, rel: &str) -> PathBuf {
@@ -1527,6 +1586,41 @@ mod tests {
         path.to_string_lossy().replace('\\', "/")
     }
 
+    fn shop_stack(name: &str) -> StackFile {
+        let mut definition = parse(r#"{"apps":[{"repo":"shop","app":"Shop"}]}"#).unwrap();
+        definition.name = Some(name.into());
+        definition
+    }
+
+    #[test]
+    fn repo_defaults_follow_linked_worktrees_and_can_be_cleared() {
+        let tmp = TempDir::new("stack-reuse");
+        let main = git_repo(&tmp, "repo/shop");
+        let owner = git_worktree(&tmp, &main, "PAYMENT-1");
+        let sibling = git_worktree(&tmp, &main, "PAYMENT-2");
+        let app = node_app("Shop", "vite", None);
+        let mut first = group("PAYMENT-1", false, vec![project(&owner, "shop", vec![app.clone()])]);
+        let second = group("PAYMENT-2", false, vec![project(&sibling, "shop", vec![app.clone()])]);
+        let hub = Hub::new(Vec::new(), |_| {});
+        hub.set_groups(vec![first.clone(), second.clone()]);
+        save_local(&hub, "PAYMENT-1", shop_stack("Default"), Some(&owner)).unwrap();
+        let inherited = current(&hub, "PAYMENT-2").unwrap();
+        assert_eq!(inherited.name.as_deref(), Some("Default"));
+        assert!(inherited.source.unwrap().inherited);
+
+        first.id = "dev::PAYMENT-1".into();
+        let other = path_string(&git_repo(&tmp, "other/shop"));
+        let mut unrelated = group("other::PAYMENT-1", false, vec![project(&other, "shop", vec![app])]);
+        unrelated.label = "PAYMENT-1".into();
+        unrelated.root_id = "other".into();
+        hub.set_groups(vec![first, second, unrelated]);
+        assert_eq!(current(&hub, "dev::PAYMENT-1").unwrap().name.as_deref(), Some("Default"));
+        assert!(current(&hub, "other::PAYMENT-1").unwrap().source.is_none());
+
+        save_local(&hub, "dev::PAYMENT-1", shop_stack("Worktree only"), None).unwrap();
+        assert!(current(&hub, "PAYMENT-2").unwrap().source.is_none());
+    }
+
     #[test]
     fn a_worktree_missing_bill_api_uses_the_same_repos_main_checkout() {
         let tmp = TempDir::new("stack-main-fallback");
@@ -1543,8 +1637,8 @@ mod tests {
         ];
         let hub = Hub::new(Vec::new(), |_| {});
         hub.set_groups(groups);
-        std::fs::write(Path::new(&linked).join(FILE), r#"{"apps":[{"repo":"bill","app":"RedeHost.Bill.API"},{"repo":"bill","app":"Both"}]}"#).unwrap();
-        let out = current(&hub, "PAYMENT-1").unwrap();
+        let definition = parse(r#"{"apps":[{"repo":"bill","app":"RedeHost.Bill.API"},{"repo":"bill","app":"Both"}]}"#).unwrap();
+        let out = save_local(&hub, "PAYMENT-1", definition, None).unwrap();
         assert!(out.missing.is_empty());
         assert_eq!(out.apps[0].project_id, main_path);
         assert!(out.apps[0].shared);
@@ -1552,4 +1646,35 @@ mod tests {
         assert!(!out.apps[1].shared);
     }
 
+    #[tokio::test]
+    async fn detects_runs_and_stops_selections_without_a_saved_stack() {
+        let tmp = TempDir::new("stack-detected-run");
+        let dir = path_string(tmp.path());
+        let app = |id| {
+            let mut app = app_with_id(node_app("Same", "node", None), id, "Same");
+            app.learn_port = false;
+            app.steps = vec![StepSpec {
+                program: Program::path("cmd.exe"),
+                args: vec!["/c".into(), "echo up && ping -n 30 127.0.0.1 >nul".into()],
+                cwd: dir.clone(),
+                env: BTreeMap::new(),
+                ready: Vec::new(),
+            }];
+            app
+        };
+        let hub = Hub::new(Vec::new(), |_| {});
+        hub.set_groups(vec![group("task", false, vec![project(&dir, "shop", vec![app("a.cmd"), app("b.cmd")])])]);
+        let detected = current(&hub, "task").unwrap().detected;
+        let first = detected[0].instance.clone();
+        let other = detected[1].instance.clone();
+        let runs = start(&hub, "task", Some(vec![first.clone()]), Duration::from_secs(20)).await.unwrap();
+        assert_eq!((runs.len(), runs[0].instance.as_str(), runs[0].state.as_str()), (1, first.as_str(), "running"));
+        assert!(!hub.states().get(&other).is_some_and(InstanceState::is_active));
+        start(&hub, "task", Some(vec![other.clone()]), Duration::from_secs(20)).await.unwrap();
+        assert!(stop(&hub, "task", false, Some(Vec::new())).await.is_err());
+        assert!(hub.states().get(&first).is_some_and(InstanceState::is_active));
+        assert!(stop(&hub, "task", false, Some(vec![first])).await.unwrap()[0].stopped);
+        assert!(hub.states().get(&other).is_some_and(InstanceState::is_active));
+        hub.stop_all();
+    }
 }
