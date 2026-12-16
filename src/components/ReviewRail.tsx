@@ -25,7 +25,7 @@ function StackButton({ group, snap, live }: { group: Group; snap: Snapshot; live
   // Once the stack is known to be missing, the row says so instead of offering a start that cannot work.
   if (stack && !stack.source)
     return (
-      <span className="wt-nostack" role="img" aria-label="No stack yet" title="No spawner.stack.json yet: open the worktree to set one up">
+      <span className="wt-nostack" role="img" aria-label="No stack yet" title="No stack yet: open the worktree to pick apps to run">
         <i className="ph ph-stack" aria-hidden="true" />
       </span>
     );

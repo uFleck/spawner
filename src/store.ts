@@ -688,20 +688,6 @@ export const actions = {
       set({ stackBusy: false });
     }
   },
-  /** Writes spawner.stack.json from the worktree's detected service apps, then shows the stack it produced. `apps`
-   *  are the ones ticked on the no-stack card; nothing means all of them. */
-  async writeStack(id: string, apps?: string[]) {
-    if (snapshot.stackBusy) return;
-    set({ stackBusy: true, stackError: null });
-    try {
-      const stack = await api.writeStack(id, apps);
-      set({ stacks: { ...snapshot.stacks, [id]: stack }, stack, stackFor: id });
-    } catch (e) {
-      set({ stackError: stackProblem(e) });
-    } finally {
-      set({ stackBusy: false });
-    }
-  },
   clearStackConflict: (instance: string) => set({ stackConflicts: without(snapshot.stackConflicts, instance) }),
   /** Runs an app. */
   start(projectId: string, appId: string, force = false) {

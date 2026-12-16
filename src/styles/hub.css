@@ -972,33 +972,36 @@ a.port:focus-visible { outline: 0; box-shadow: var(--ring); }
 .port.none { grid-column: span 2; justify-content: flex-end; background: none; padding: 0 4px 0 0; color: var(--text-tertiary); font: 400 10.5px var(--font-mono); }
 .stale { color: var(--warn); font: 500 10.5px var(--font-mono); }
 
-.st-app .edit { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
-.st-app .edit input {
+.st-app .edit, .ns-conflicts .edit { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.st-app .edit input, .ns-conflicts .edit input {
   width: 84px; height: 24px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--r);
   background: var(--bg-page); color: var(--text-primary); font: 500 12px var(--font-mono); outline: 0;
 }
-.st-app .edit input:focus { border-color: var(--accent); box-shadow: var(--ring); }
-.st-app .edit input.bad { border-color: var(--err); }
-.st-app .edit .btn { height: 24px; padding: 0 8px; font-size: 11px; gap: 5px; }
-.st-app .edit .hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-tertiary); font: 400 10.5px var(--font-ui); }
-.st-app .edit .hint.bad { color: var(--err); }
-.st-app .edit .hint.dirty { color: var(--accent-text); font-weight: 500; }
+.st-app .edit input:focus, .ns-conflicts .edit input:focus { border-color: var(--accent); box-shadow: var(--ring); }
+.st-app .edit input.bad, .ns-conflicts .edit input.bad { border-color: var(--err); }
+.st-app .edit .btn, .ns-conflicts .edit .btn { height: 24px; padding: 0 8px; font-size: 11px; gap: 5px; }
+.st-app .edit .hint, .ns-conflicts .edit .hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-tertiary); font: 400 10.5px var(--font-ui); }
+.st-app .edit .hint.bad, .ns-conflicts .edit .hint.bad { color: var(--err); }
+.st-app .edit .hint.dirty, .ns-conflicts .edit .hint.dirty { color: var(--accent-text); font-weight: 500; }
 
 /* The conflict stays inside its card and wraps its two actions beside the message when there is room, so a busy port
    adds one or two lines, not a block that pushes the other apps away. */
-.st-app .cf {
+.st-app .cf, .ns-conflicts .cf {
   grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 6px; padding-top: 6px;
   border-top: 1px dashed color-mix(in srgb, var(--err) 40%, transparent);
   color: var(--err); font: 500 11.5px/1.4 var(--font-ui);
 }
-.st-app .cf span { flex: 1 1 220px; }
-.st-app .cf b { font-family: var(--font-mono); font-weight: 600; }
-.st-app .cf .btn { height: 24px; padding: 0 8px; font-size: 11px; border-color: currentColor; }
+.st-app .cf span, .ns-conflicts .cf span { flex: 1 1 220px; }
+.st-app .cf b, .ns-conflicts .cf b { font-family: var(--font-mono); font-weight: 600; }
+.st-app .cf .btn, .ns-conflicts .cf .btn { height: 24px; padding: 0 8px; font-size: 11px; border-color: currentColor; }
+.ns-conflicts { display: grid; gap: 4px; margin: 2px 0 4px; }
+.ns-conflict { padding-top: 2px; }
+.ns-conflicts .cf { margin-top: 0; }
 
 .editfoot { display: flex; align-items: flex-start; gap: 6px; margin: 10px 2px 0; color: var(--text-tertiary); font: 400 11.5px/1.45 var(--font-ui); }
 .editfoot > i { flex: none; margin-top: 2px; }
 .editfoot code { font: 500 11px var(--font-mono); color: var(--text-secondary); }
-.st-missing { display: flex; align-items: center; gap: 6px; margin: 8px 2px 0; color: var(--warn); font: 400 11.5px var(--font-ui); }
+.st-missing { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 2px 0; color: var(--warn); font: 400 11.5px var(--font-ui); }
 .st-error { display: flex; align-items: flex-start; gap: 6px; margin: 8px 2px 0; color: var(--err); font: 400 11.5px/1.45 var(--font-ui); }
 .st-error > i, .st-missing > i { flex: none; margin-top: 2px; }
 .st-loading { display: flex; align-items: center; gap: 8px; margin: 2px; color: var(--text-tertiary); font: 400 12px var(--font-ui); }
@@ -1025,8 +1028,49 @@ a.port:focus-visible { outline: 0; box-shadow: var(--ring); }
 .pk .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pk small { flex: none; color: var(--text-tertiary); font: 400 10.5px var(--font-mono); }
 .nostack .row2 { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.nostack .row2 .btn { height: 28px; padding: 0 10px; font-size: 12px; gap: 5px; }
 .pick-note { display: flex; align-items: center; gap: 6px; margin: 0 0 2px; color: var(--text-tertiary); font: 400 11.5px var(--font-ui); }
 .pick-note i { flex: none; }
+.reuse-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 0 0 4px; }
+.reuse-opt { display: inline-flex; align-items: center; gap: 7px; min-width: 0; font: 500 12px var(--font-ui); cursor: pointer; }
+.reuse-opt input { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
+.reuse-opt b { font: 600 11.5px var(--font-mono); }
+.reuse-opt:has(input:disabled) { color: var(--text-tertiary); cursor: default; }
+.reuse-row select, .ste-reuse select {
+  height: 28px; min-width: 0; max-width: 100%; padding: 0 6px; border: 1px solid var(--border-strong); border-radius: var(--r);
+  background: var(--bg-page); color: var(--text-primary); font: 500 12px var(--font-mono); outline: 0;
+}
+.reuse-row select:focus, .ste-reuse select:focus { border-color: var(--accent); box-shadow: var(--ring); }
+.reuse-row select:disabled, .ste-reuse select:disabled { opacity: 0.6; }
+
+/* compact stack editor */
+.dlg:has(.ste-list) { width: 620px; }
+.dlg:has(.ste-list) .dlg-b { padding-left: 24px; }
+.ste-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--border-default); border-radius: var(--r); }
+.ste-row { padding: 8px 10px; }
+.ste-row + .ste-row { border-top: 1px solid var(--border-default); }
+.ste-app { display: flex; align-items: center; gap: 8px; min-width: 0; font: 500 12.5px/1.35 var(--font-ui); cursor: pointer; }
+.ste-app input { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
+.ste-nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ste-row.off .ste-nm { color: var(--text-tertiary); text-decoration: line-through; }
+.ste-app small {
+  flex: 0 1 auto; min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-tertiary); font: 400 10.5px var(--font-mono);
+}
+.ste-env { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 0 22px; }
+.ste-kv { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.ste-kv input {
+  min-width: 0; height: 24px; padding: 0 7px; border: 1px solid var(--border-default); border-radius: var(--r);
+  background: var(--bg-page); color: var(--text-primary); font: 500 11.5px var(--font-mono); outline: 0;
+}
+.ste-kv input:first-child { flex: 0 1 38%; }
+.ste-kv input:nth-of-type(2) { flex: 1 1 auto; }
+.ste-kv input:focus { border-color: var(--accent); box-shadow: var(--ring); }
+.ste-kv .ib { flex: none; }
+.ste-env > .btn { align-self: flex-start; height: 24px; padding: 0 8px; font-size: 11px; gap: 5px; }
+.ste-note { margin: 0; color: var(--text-secondary); font: 400 12px/1.45 var(--font-ui); }
+.ste-note code { font: 500 11px var(--font-mono); color: var(--text-primary); }
+.ste-reuse { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 10px; border: 1px solid var(--border-default); border-radius: var(--r); }
 /* The prompt is long, so its preview gets a wider sheet than the other dialogs. */
 .dlg:has(.copybox) { width: 660px; }
 .dlg:has(.copybox) .dlg-b { padding-left: 24px; }
