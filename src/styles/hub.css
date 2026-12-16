@@ -1002,6 +1002,9 @@ a.port:focus-visible { outline: 0; box-shadow: var(--ring); }
 .editfoot > i { flex: none; margin-top: 2px; }
 .editfoot code { font: 500 11px var(--font-mono); color: var(--text-secondary); }
 .st-missing { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 2px 0; color: var(--warn); font: 400 11.5px var(--font-ui); }
+.st-missing > span { flex: 1; overflow-wrap: anywhere; }
+.st-checkout-form { display: grid; gap: 8px; }
+.st-checkout-form > input { min-width: 0; padding: 7px 8px; border: 1px solid var(--border-default); border-radius: var(--r); background: var(--bg-page); color: var(--text-primary); font: inherit; }
 .st-error { display: flex; align-items: flex-start; gap: 6px; margin: 8px 2px 0; color: var(--err); font: 400 11.5px/1.45 var(--font-ui); }
 .st-error > i, .st-missing > i { flex: none; margin-top: 2px; }
 .st-loading { display: flex; align-items: center; gap: 8px; margin: 2px; color: var(--text-tertiary); font: 400 12px var(--font-ui); }

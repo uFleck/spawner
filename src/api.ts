@@ -109,6 +109,7 @@ export interface StackApp {
 export interface StackMissing {
   repo: string;
   app: string;
+  checkoutProvided?: boolean;
 }
 
 export interface ResolvedStack {
@@ -341,6 +342,8 @@ export const api = {
   companionDismiss: (instanceId: string) => invoke<void>("companion_dismiss", { instance: instanceId }),
   /** The worktree's resolved stack: its local or manifest stack matched to this checkout's apps. */
   stack: (worktree: string) => invoke<ResolvedStack>("stack", { worktree }),
+  provideStackCheckout: (worktree: string, repo: string, remote: string | null) =>
+    invoke<ResolvedStack>("provide_stack_checkout", { worktree, repo, remote }),
   /** Saves a stack on this Spawner for the worktree, optionally making it the default for new worktrees of one repo. */
   saveLocalStack: (worktree: string, definition: StackDefinition, reuseProjectId: string | null) =>
     invoke<ResolvedStack>("save_local_stack", { worktree, definition, reuseProjectId }),

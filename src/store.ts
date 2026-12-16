@@ -576,6 +576,21 @@ export const actions = {
     if (id) void loadStack(id, true);
   },
   loadStack,
+  async provideStackCheckout(worktree: string, repo: string, remote: string | null) {
+    try {
+      const stack = await api.provideStackCheckout(worktree, repo, remote);
+      const roots = await api.getRoots();
+      set({
+        roots,
+        stacks: { [stack.worktree]: stack },
+        ...(snapshot.selectedWorktree === worktree
+          ? { selectedWorktree: stack.worktree, stack, stackFor: stack.worktree, stackError: null }
+          : {}),
+      });
+    } catch (e) {
+      throw new Error(stackProblem(e));
+    }
+  },
   /**
    * Asks gh for the open PRs. Never throws: a missing gh only empties the In review section, which says why, while the
    * rest of the app keeps working. Returns whether it worked, so App.tsx can back off from a failing gh.

@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { isActive, type Group, type ResolvedStack, type StackApp, type StackDefinition } from "../api";
 import { actions, type Snapshot, type StackConflict } from "../store";
 import { IconButton } from "./IconButton";
+import { MissingStackApps } from "./MissingStackApps";
+import { StackEditor } from "./StackEditor";
 import { ReuseOption, reuseProject, type ReuseState } from "./StackReuse";
 
 interface Props {
@@ -228,6 +230,8 @@ export function StackCard({ snap, group, stack }: Props) {
   /** Apps picked on the no-stack card. Null means the defaults: the apps already running here, else all detected. */
   const [picked, setPicked] = useState<Set<string> | null>(null);
   const [reuse, setReuse] = useState<ReuseState>({ on: false, projectId: null });
+  const [editor, setEditor] = useState(false);
+  const closeEditor = useCallback(() => setEditor(false), []);
   /** The conflicted no-stack app whose port field is open. */
   const [portEdit, setPortEdit] = useState<string | null>(null);
   /** Narrow windows fold the app list to its header line, so the logs keep the height; CSS ignores it when wide. */
@@ -235,6 +239,7 @@ export function StackCard({ snap, group, stack }: Props) {
   useEffect(() => {
     setPicked(null);
     setReuse({ on: false, projectId: null });
+    setEditor(false);
     setPortEdit(null);
     setEditing(false);
     setFocus(null);
@@ -416,6 +421,13 @@ export function StackCard({ snap, group, stack }: Props) {
             </button>
           ) : null;
         })}
+        {stack.definition && (
+          <button type="button" className="btn btn-ghost sm" aria-label="Edit stack" title="Edit stack"
+            disabled={snap.stackBusy} onClick={() => setEditor(true)}>
+            <i className="ph ph-stack" />
+            <span className="lbl">Edit stack</span>
+          </button>
+        )}
         <button
           type="button"
           className="btn btn-ghost sm"
@@ -477,16 +489,18 @@ export function StackCard({ snap, group, stack }: Props) {
           )}
         </p>
       )}
-      {stack.missing.length > 0 && (
-        <p className="st-missing">
-          <i className="ph ph-warning" /> Missing from the worktree and main checkout:{" "}
-          {stack.missing.map((app) => `${app.repo}/${app.app}`).join(", ")}
-        </p>
-      )}
+      <MissingStackApps
+        missing={stack.missing}
+        disabled={snap.stackBusy}
+        provideCheckout={(repo, remote) => actions.provideStackCheckout(group.id, repo, remote)}
+      />
       {snap.stackError ? (
         <p className="st-error" role="alert">
           <i className="ph ph-warning-circle" /> {snap.stackError}
         </p>
+      ) : null}
+      {editor && stack.definition ? (
+        <StackEditor key={group.id} snap={snap} group={group} stack={stack} definition={stack.definition} onClose={closeEditor} />
       ) : null}
     </section>
   );
