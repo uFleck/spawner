@@ -1199,6 +1199,7 @@ mod tests {
                 root: Some("C:/dev/PAYMENT-9986".into()),
                 root_id: "c:/dev".into(),
                 root_path: "C:/dev".into(),
+                stack_checkout_for: None,
                 main: false,
                 projects: vec![project("C:/dev/PAYMENT-9986", "bill", vec![app("Acme.Bill.API")]), project("C:/dev/PAYMENT-9986", "account", vec![app("Acme.Account.App")])],
             },
@@ -1208,6 +1209,7 @@ mod tests {
                 root: None,
                 root_id: "c:/dev".into(),
                 root_path: "C:/dev".into(),
+                stack_checkout_for: None,
                 main: true,
                 projects: vec![project("C:/dev", "bill", vec![app("Acme.Bill.API")])],
             },
@@ -1408,6 +1410,7 @@ mod tests {
             root: Some(path.clone()),
             root_id: path.clone(),
             root_path: path.clone(),
+            stack_checkout_for: None,
             main: false,
             projects: vec![Project {
                 id: path.clone(),
@@ -1466,7 +1469,7 @@ mod tests {
     fn hub_with(app: &AppDef) -> (Arc<Hub>, Hit) {
         let hub = Hub::new(Vec::new(), |_| {});
         let project = Project { id: "p".into(), repo: "r".into(), path: "p".into(), branch: None, apps: vec![app.clone()] };
-        let group = Group { id: "g".into(), label: "g".into(), root: None, root_id: "r".into(), root_path: "r".into(), main: false, projects: vec![project] };
+        let group = Group { id: "g".into(), label: "g".into(), root: None, root_id: "r".into(), root_path: "r".into(), stack_checkout_for: None, main: false, projects: vec![project] };
         hub.set_groups(vec![group]);
         let hit = all_hits(&hub.groups()).remove(0);
         (hub, hit)
@@ -1500,7 +1503,7 @@ mod tests {
         task.kind = "custom".into();
         task.mode = AppMode::Task;
         let project = Project { id: "p".into(), repo: "r".into(), path: "p".into(), branch: None, apps: vec![app("web"), task] };
-        let group = Group { id: "g".into(), label: "g".into(), root: None, root_id: "r".into(), root_path: "r".into(), main: false, projects: vec![project] };
+        let group = Group { id: "g".into(), label: "g".into(), root: None, root_id: "r".into(), root_path: "r".into(), stack_checkout_for: None, main: false, projects: vec![project] };
         let json = list_json(&[group], &HashMap::new(), &HashMap::new(), None, false, None);
         let apps = &json["worktrees"][0]["projects"][0]["apps"];
         assert_eq!((apps[0]["kind"].as_str(), apps[0]["mode"].as_str()), (Some("dotnet-run"), Some("service")));
@@ -1514,7 +1517,7 @@ mod tests {
         let mut inferred = app("inferred");
         inferred.port = Some(7398);
         let project = Project { id: "p".into(), repo: "r".into(), path: "p".into(), branch: None, apps: vec![dev.clone(), inferred.clone()] };
-        let group = Group { id: "g".into(), label: "g".into(), root: None, root_id: "r".into(), root_path: "r".into(), main: false, projects: vec![project] };
+        let group = Group { id: "g".into(), label: "g".into(), root: None, root_id: "r".into(), root_path: "r".into(), stack_checkout_for: None, main: false, projects: vec![project] };
         let learned = HashMap::from([(instance_id("p", &dev.id), 5173), (instance_id("p", &inferred.id), 9999)]);
         let json = list_json(std::slice::from_ref(&group), &HashMap::new(), &learned, None, false, None);
         let apps = &json["worktrees"][0]["projects"][0]["apps"];
@@ -1545,6 +1548,7 @@ mod tests {
                 root: None,
                 root_id: "c:/dev".into(),
                 root_path: "C:/dev".into(),
+                stack_checkout_for: None,
                 main: false,
                 projects: vec![Project { id: dir.clone(), repo: "shop".into(), path: dir, branch: None, apps: vec![web] }],
             },
@@ -1554,6 +1558,7 @@ mod tests {
                 root: None,
                 root_id: "c:/dev".into(),
                 root_path: "C:/dev".into(),
+                stack_checkout_for: None,
                 main: false,
                 projects: vec![Project { id: plain_dir.clone(), repo: "shop".into(), path: plain_dir, branch: None, apps: vec![other] }],
             },
@@ -1607,6 +1612,7 @@ mod tests {
             root: None,
             root_id: "c:/dev".into(),
             root_path: "C:/dev".into(),
+            stack_checkout_for: None,
             main: false,
             projects: vec![Project { id: dir.clone(), repo: "shop".into(), path: dir, branch: None, apps: vec![web] }],
         }]);
@@ -1665,6 +1671,7 @@ mod tests {
             root: None,
             root_id: repo.clone(),
             root_path: repo.clone(),
+            stack_checkout_for: None,
             main: true,
             projects: vec![Project { id: repo.clone(), repo: "umbler-hub".into(), path: repo.clone(), branch: None, apps: vec![app.clone()] }],
         }]);

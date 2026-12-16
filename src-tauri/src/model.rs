@@ -84,6 +84,8 @@ pub struct Root {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_checkout_for: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -96,6 +98,8 @@ pub struct Group {
     /// The configured scan folder this group came from: a normalized key, and the path as configured.
     pub root_id: String,
     pub root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack_checkout_for: Option<String>,
     pub main: bool,
     pub projects: Vec<Project>,
 }

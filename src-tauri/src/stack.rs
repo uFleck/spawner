@@ -181,6 +181,7 @@ pub struct StackAppOut {
 pub struct MissingOut {
     pub repo: String,
     pub app: String,
+    pub checkout_provided: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -265,8 +266,14 @@ pub fn resolve(
 
     let mut declared: Vec<BTreeMap<String, String>> = Vec::new();
     for entry in &definition.apps {
-        let Some((project, owner, app)) = resolve_entry(groups, group, &entry.repo, &entry.app) else {
-            out.missing.push(MissingOut { repo: entry.repo.clone(), app: entry.app.clone() });
+        let provided = provided_checkout(groups, group, &entry.repo);
+        let hit = resolve_entry(groups, group, &entry.repo, &entry.app).or_else(|| {
+            let (project, owner) = provided?;
+            let app = project.apps.iter().find(|a| matches_app(&a.name, &a.id, &entry.app))?;
+            Some((project, owner, app))
+        });
+        let Some((project, owner, app)) = hit else {
+            out.missing.push(MissingOut { repo: entry.repo.clone(), app: entry.app.clone(), checkout_provided: provided.is_some() });
             continue;
         };
         let key = instance_id(&project.id, &app.id);
@@ -954,7 +961,7 @@ fn main_checkout_for_app<'a>(
     let identity = identity.as_deref();
     let candidates: Vec<(&Project, &Group)> = groups
         .iter()
-        .filter(|group| !same_group(group, current))
+        .filter(|group| group.stack_checkout_for.is_none() && !same_group(group, current))
         .flat_map(|group| {
             group
                 .projects
@@ -999,6 +1006,13 @@ fn resolve_entry<'a>(
     let (main_project, main_group) = main_checkout_for_app(groups, group, None, repo, app)?;
     let found = main_project.apps.iter().find(|a| matches_app(&a.name, &a.id, app))?;
     Some((main_project, main_group, found))
+}
+
+fn provided_checkout<'a>(groups: &'a [Group], group: &Group, repo: &str) -> Option<(&'a Project, &'a Group)> {
+    groups.iter().filter(|owner| owner.stack_checkout_for.as_ref() == Some(&group.root_id)).find_map(|owner| {
+        owner.projects.iter().find(|project| same(&project.repo, repo) && same(&project.path, &owner.root_path))
+            .map(|project| (project, owner))
+    })
 }
 
 fn checkout_of(group: &Group, owner: &Group) -> String {
@@ -1100,7 +1114,7 @@ mod tests {
     }
 
     fn group(id: &str, main: bool, projects: Vec<Project>) -> Group {
-        Group { id: id.into(), label: id.into(), root: None, root_id: "c:/dev".into(), root_path: "C:/dev".into(), main, projects }
+        Group { id: id.into(), label: id.into(), root: None, root_id: "c:/dev".into(), root_path: "C:/dev".into(), stack_checkout_for: None, main, projects }
     }
 
     fn node_app(name: &str, kind: &str, port: Option<u16>) -> AppDef {

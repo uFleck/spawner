@@ -399,6 +399,7 @@ mod tests {
             root: None,
             root_id: "c:/dev".into(),
             root_path: "C:/dev".into(),
+            stack_checkout_for: None,
             main,
             projects,
         };

@@ -34,7 +34,7 @@ pub fn display_name(root: &Root) -> String {
 
 /// `SPAWNER_ROOT` is a `;`-separated list of folders.
 pub fn from_env_value(value: &str) -> Vec<Root> {
-    dedupe(value.split(';').filter(|p| !p.trim().is_empty()).map(|p| Root { path: normalize(p), label: None }).collect())
+    dedupe(value.split(';').filter(|p| !p.trim().is_empty()).map(|p| Root { path: normalize(p), label: None, stack_checkout_for: None }).collect())
 }
 
 fn dedupe(roots: Vec<Root>) -> Vec<Root> {
@@ -47,7 +47,7 @@ fn dedupe(roots: Vec<Root>) -> Vec<Root> {
 pub fn load(file: &Path, env_value: Option<&str>) -> Vec<Root> {
     match std::fs::read_to_string(file) {
         Ok(text) => match serde_json::from_str::<Vec<Root>>(&text) {
-            Ok(roots) => dedupe(roots.into_iter().map(|r| Root { path: normalize(&r.path), label: r.label }).collect()),
+            Ok(roots) => dedupe(roots.into_iter().map(|r| Root { path: normalize(&r.path), ..r }).collect()),
             Err(e) => {
                 eprintln!("spawner: ignoring unreadable {}: {e}", file.display());
                 Vec::new()
@@ -82,7 +82,7 @@ pub fn add(roots: &[Root], path: &str, label: Option<String>) -> Result<Vec<Root
                 existing.label = label;
             }
         }
-        None => next.push(Root { path, label }),
+        None => next.push(Root { path, label, stack_checkout_for: None }),
     }
     Ok(next)
 }
@@ -105,10 +105,10 @@ mod tests {
 
     #[test]
     fn names_come_from_the_label_or_the_folder() {
-        assert_eq!(display_name(&Root { path: "C:/dev/bill".into(), label: None }), "bill");
-        assert_eq!(display_name(&Root { path: "C:/dev/bill".into(), label: Some("Work".into()) }), "Work");
-        assert_eq!(display_name(&Root { path: "C:/dev/bill".into(), label: Some("  ".into()) }), "bill");
-        assert_eq!(display_name(&Root { path: "C:/".into(), label: None }), "C:/");
+        assert_eq!(display_name(&Root { path: "C:/dev/bill".into(), label: None, stack_checkout_for: None }), "bill");
+        assert_eq!(display_name(&Root { path: "C:/dev/bill".into(), label: Some("Work".into()), stack_checkout_for: None }), "Work");
+        assert_eq!(display_name(&Root { path: "C:/dev/bill".into(), label: Some("  ".into()), stack_checkout_for: None }), "bill");
+        assert_eq!(display_name(&Root { path: "C:/".into(), label: None, stack_checkout_for: None }), "C:/");
     }
 
     #[test]
@@ -125,7 +125,7 @@ mod tests {
         assert_eq!(load(&file, Some("C:/from-env")).len(), 1, "no file yet: the environment seeds the list");
         assert!(load(&file, None).is_empty(), "no file and no environment: no roots");
 
-        let roots = vec![Root { path: "C:/a".into(), label: Some("A".into()) }, Root { path: "C:/b".into(), label: None }];
+        let roots = vec![Root { path: "C:/a".into(), label: Some("A".into()), stack_checkout_for: None }, Root { path: "C:/b".into(), label: None, stack_checkout_for: None }];
         save(&file, &roots).unwrap();
         assert_eq!(load(&file, Some("C:/from-env")), roots);
         let text = std::fs::read_to_string(&file).unwrap();
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn remove_matches_any_spelling_of_the_path() {
-        let roots = vec![Root { path: "C:/a".into(), label: None }, Root { path: "C:/b".into(), label: None }];
+        let roots = vec![Root { path: "C:/a".into(), label: None, stack_checkout_for: None }, Root { path: "C:/b".into(), label: None, stack_checkout_for: None }];
         let left = remove(&roots, "C:\\a\\");
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].path, "C:/b");
