@@ -149,7 +149,7 @@ export function WorktreeView({ snap, group, log }: Props) {
         </div>
       )}
 
-      <StackCard snap={snap} group={group} stack={stack} onToast={log.onToast} />
+      <StackCard snap={snap} group={group} stack={stack} />
       <LogPane {...log} scope={scope} scopeLabel={group.label} />
     </div>
   );

@@ -1,15 +1,14 @@
 import { useEffect, useState } from "react";
-import { isActive, type Group, type ResolvedStack, type StackApp } from "../api";
-import { actions, type Snapshot } from "../store";
-import { Dialog } from "./ConcludeDialog";
+import { isActive, type Group, type ResolvedStack, type StackApp, type StackDefinition } from "../api";
+import { actions, type Snapshot, type StackConflict } from "../store";
 import { IconButton } from "./IconButton";
+import { ReuseOption, reuseProject, type ReuseState } from "./StackReuse";
 
 interface Props {
   snap: Snapshot;
   group: Group;
   /** The worktree's stack, or null while it is being read for the first time. */
   stack: ResolvedStack | null;
-  onToast: (text: string) => void;
 }
 
 const PORT_MIN = 1024;
@@ -34,7 +33,7 @@ function PortEdit({ app, label, autoFocus }: { app: StackApp; label: string; aut
       ? "↵ to save"
       : app.portSource === "worktree"
         ? `saved, override for ${label}`
-        : "repo default";
+        : "stack default";
   return (
     <div className="edit">
       <input
@@ -70,6 +69,38 @@ function PortEdit({ app, label, autoFocus }: { app: StackApp; label: string; aut
   );
 }
 
+/** A busy port inside a stack row or the no-stack picker, with the next free port on offer. */
+function ConflictNotice({
+  app,
+  conflict,
+  busy,
+  onUse,
+  onEdit,
+}: {
+  app: string;
+  conflict: StackConflict;
+  busy?: boolean;
+  onUse: () => void;
+  onEdit?: () => void;
+}) {
+  return (
+    <div className="cf" role="alert">
+      <span>
+        <i className="ph-fill ph-warning-circle" /> Port <b>{conflict.port}</b> is in use
+        {conflict.holder ? ` by ${conflict.holder}` : ""}. {app} didn’t start.
+      </span>
+      <button type="button" className="btn btn-ghost sm" disabled={busy} onClick={onUse}>
+        Use {conflict.free} and start
+      </button>
+      {onEdit ? (
+        <button type="button" className="btn btn-ghost sm" disabled={busy} onClick={onEdit}>
+          Edit port
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 /** One app of the stack: what it is, where it runs, its port, and how to run or stop just it. */
 function StackRow({
   snap,
@@ -77,6 +108,7 @@ function StackRow({
   editing,
   focus,
   label,
+  local,
   worktree,
   onEditPort,
 }: {
@@ -85,6 +117,7 @@ function StackRow({
   editing: boolean;
   focus: boolean;
   label: string;
+  local: boolean;
   /** The worktree group id, for the "start it again" after a port move. */
   worktree: string;
   onEditPort: () => void;
@@ -98,6 +131,7 @@ function StackRow({
   const port = live ? (livePort ?? app.port) : app.port;
   const stale = live && app.port != null && livePort != null && livePort !== app.port;
   const override = app.portSource === "worktree";
+  const defaultName = local ? "Stack default" : "Repo default";
   return (
     <li className="st-app" data-state={kind} data-conflict={conflict ? "" : undefined}>
       <span className="dot" />
@@ -133,7 +167,15 @@ function StackRow({
             </a>
             <span
               className={`tag${override ? " ov" : ""}`}
-              title={override ? `Override for ${label}, kept by Spawner. Repo default: ${app.defaultPort ?? "none"}` : app.portSource === "detected" ? "Port detected from the project" : "Repo default, from spawner.stack.json"}
+              title={
+                override
+                  ? `Override for ${label}, kept by Spawner. ${defaultName}: ${app.defaultPort ?? "none"}`
+                  : app.portSource === "detected"
+                    ? "Port detected from the project"
+                    : local
+                      ? "Port from the local stack"
+                      : "Repo default, from spawner.stack.json"
+              }
             >
               {override ? "override" : app.portSource === "detected" ? "detected" : "default"}
             </span>
@@ -153,29 +195,20 @@ function StackRow({
         />
       </div>
       {conflict ? (
-        <div className="cf" role="alert">
-          <span>
-            <i className="ph-fill ph-warning-circle" /> Port <b>{conflict.port}</b> is in use
-            {conflict.holder ? ` by ${conflict.holder}` : ""}. {app.app} didn’t start.
-          </span>
-          <button
-            type="button"
-            className="btn btn-ghost sm"
-            onClick={() => {
-              // Save first: start_stack resolves the ports on the backend, so it must see the new one.
-              void (async () => {
-                await actions.setPort(app.projectId, app.appId, conflict.free);
-                actions.clearStackConflict(app.instance);
-                await actions.startStack(worktree);
-              })();
-            }}
-          >
-            Use {conflict.free} and start
-          </button>
-          <button type="button" className="btn btn-ghost sm" onClick={onEditPort}>
-            Edit port
-          </button>
-        </div>
+        <ConflictNotice
+          app={app.app}
+          conflict={conflict}
+          busy={snap.stackBusy}
+          onUse={() => {
+            // Save first: start_stack resolves the ports on the backend, so it must see the new one.
+            void (async () => {
+              await actions.setPort(app.projectId, app.appId, conflict.free);
+              actions.clearStackConflict(app.instance);
+              await actions.startStack(worktree);
+            })();
+          }}
+          onEdit={onEditPort}
+        />
       ) : null}
       <div className="bar">
         <i />
@@ -184,107 +217,27 @@ function StackRow({
   );
 }
 
-/** The AI prompt the mockup offers: what to write in spawner.stack.json, with what Spawner already detected. */
-function aiPrompt(group: Group, stack: ResolvedStack): string {
-  const repo = group.projects[0]?.repo ?? "this repo";
-  const path = group.projects[0]?.path ?? repo;
-  const apps = stack.detected
-    .map((d) => `- ${d.repo}: ${d.app} (${d.kind}${d.port != null ? `, port ${d.port}` : ""}${d.portSettable ? "" : ", cannot take a port"})`)
-    .join("\n");
-  return [
-    `Add a Spawner stack to ${repo}. Create ${repo}/spawner.stack.json at the repo root with the apps a reviewer needs to run and test a branch:`,
-    "",
-    "{",
-    '  "name": "…",',
-    '  "apps": [',
-    "    {",
-    `      "repo": "${repo}",`,
-    '      "app": "<app name as Spawner lists it>",',
-    '      "port": <default port>,',
-    '      "env": { "<Setting__BaseUrl>": "http://localhost:{port:<other app name>}" }',
-    "    },",
-    '    { "repo": "<other repo>", "app": "<other app name>", "port": <default port> }',
-    "  ],",
-    '  "open": ["<the app to open in the browser>"]',
-    "}",
-    "",
-    "Rules:",
-    "- `repo` is the repo folder name; an app from a repo this worktree does not hold runs from its main checkout.",
-    "- `port` is the repo default. A per-worktree port is an override that Spawner keeps in its app data (Edit ports, or hub_set_port); it is never written to this file or committed.",
-    "- When one app calls another, link them with `env` and `{port:<app name>}` instead of hard-coding the port, so a moved port follows. `{port}` is the app's own port, `{cwd}` its folder.",
-    "- Only iis-express, dotnet-run, vite, next, react and node apps can take a port; leave `port` out for the rest (tauri, tasks).",
-    "",
-    `Apps Spawner detected in ${path}:`,
-    apps || "- (none)",
-    "",
-    `Then call hub_rescan and hub_get_stack({ worktree: "${group.label}" }) to check it, and hub_start_stack to run it.`,
-  ].join("\n");
-}
-
 /**
- * What "Copy AI prompt" puts on the clipboard, shown before it is copied: the manifest, the port rule and the apps
- * Spawner already detected.
+ * The stack of the selected worktree: a saved or manifest stack with its apps, ports and per-app controls, or the
+ * detected apps to run together and save on this Spawner when there is none yet.
  */
-function PromptDialog({ prompt, onClose, onToast }: { prompt: string; onClose: () => void; onToast: (text: string) => void }) {
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    void navigator.clipboard.writeText(prompt).then(
-      () => {
-        setCopied(true);
-        onToast("AI prompt copied");
-      },
-      () => onToast("Could not copy to the clipboard"),
-    );
-  };
-  return (
-    <Dialog
-      tone="ask"
-      icon="ph ph-stack-plus"
-      title="AI prompt for a stack"
-      lead="This is exactly what the copy button puts on your clipboard: the file to write, the ports rule, and the apps Spawner already found."
-      onClose={onClose}
-      footer={
-        <>
-          <span className="grow" />
-          <button type="button" className="btn btn-ghost" onClick={onClose}>
-            Close
-          </button>
-          <button type="button" className="btn btn-primary" data-first onClick={copy}>
-            <i className={copied ? "ph-bold ph-check" : "ph ph-copy"} aria-hidden="true" />
-            {copied ? "Copied" : "Copy prompt"}
-          </button>
-        </>
-      }
-    >
-      <div className="copybox">
-        <pre>{prompt}</pre>
-      </div>
-      <p className="dlg-note">
-        <i className="ph ph-info" aria-hidden="true" />
-        Ports here are repo defaults. A port changed in Spawner is an override kept in its app data, never written to
-        this file or committed.
-      </p>
-    </Dialog>
-  );
-}
-
-/**
- * The stack of the selected worktree: the manifest it came from, every app with its port, the per-app controls, the
- * overrides, and what to do about a busy port or a repo that has no manifest yet.
- */
-export function StackCard({ snap, group, stack, onToast }: Props) {
+export function StackCard({ snap, group, stack }: Props) {
   const [editing, setEditing] = useState(false);
   /** The app whose port field should take focus when editing opens, from the conflict's "Edit port". */
   const [focus, setFocus] = useState<string | null>(null);
   /** Apps picked on the no-stack card. Null means the defaults: the apps already running here, else all detected. */
   const [picked, setPicked] = useState<Set<string> | null>(null);
-  /** Whether the AI prompt is being previewed. */
-  const [prompt, setPrompt] = useState(false);
+  const [reuse, setReuse] = useState<ReuseState>({ on: false, projectId: null });
+  /** The conflicted no-stack app whose port field is open. */
+  const [portEdit, setPortEdit] = useState<string | null>(null);
   /** Narrow windows fold the app list to its header line, so the logs keep the height; CSS ignores it when wide. */
   const [folded, setFolded] = useState(() => matchMedia("(max-width: 959px)").matches);
   useEffect(() => {
     setPicked(null);
-    setPrompt(false);
+    setReuse({ on: false, projectId: null });
+    setPortEdit(null);
+    setEditing(false);
+    setFocus(null);
   }, [group.id]);
 
   if (!stack) {
@@ -305,15 +258,33 @@ export function StackCard({ snap, group, stack, onToast }: Props) {
 
   if (!stack.source) {
     const detected = stack.detected;
-    // A stack is saved from what is already running here, like the old "new preset from running apps"; with nothing
-    // running, every detected app is ticked.
+    // Ticked apps are the ones already running here; with nothing running, every detected app is ticked.
     const running = detected.filter((d) => isActive(snap.states[d.instance]));
     const chosen = picked ?? new Set((running.length ? running : detected).map((d) => d.instance));
+    const selected = detected.filter((d) => chosen.has(d.instance));
+    const selectedInstances = selected.map((d) => d.instance);
+    const activeSelected = selected.filter((d) => isActive(snap.states[d.instance]));
+    const reuseProjects = group.projects.filter((p) => selected.some((d) => d.projectId === p.id));
+    const reuseId = reuseProject(reuseProjects, reuse);
+    const conflicts = selected.flatMap((d) => {
+      const conflict = snap.stackConflicts[d.instance];
+      return conflict ? [{ app: d, conflict }] : [];
+    });
     const toggle = (id: string) => {
       const next = new Set(chosen);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      if (next.has(id)) {
+        next.delete(id);
+        actions.clearStackConflict(id);
+      } else {
+        next.add(id);
+      }
       setPicked(next);
+    };
+    const save = () => {
+      if (!selected.length) return;
+      // New definitions name apps by id, so duplicate display names stay distinct.
+      const definition: StackDefinition = { apps: selected.map((d) => ({ repo: d.repo, app: d.appId })) };
+      void actions.saveLocalStack(group.id, definition, reuseId);
     };
     return (
       <section className="stack" aria-label="Stack">
@@ -321,18 +292,13 @@ export function StackCard({ snap, group, stack, onToast }: Props) {
           <i className="ph ph-stack-plus" aria-hidden="true" />
           <b>No stack yet</b>
           <p>
-            Spawner found these apps in {group.label} ({group.projects.map((p) => p.repo).join(", ")}). A stack is the
-            set a reviewer needs to run and test the branch; writing it to <code>spawner.stack.json</code> and
-            committing it gives every new worktree of the repo the same one.
+            Spawner found these apps in {group.label} ({group.projects.map((p) => p.repo).join(", ")}). Pick the ones to
+            run together or save them on this Spawner.
           </p>
           <div className="picks2">
             {detected.map((d) => (
               <label className="pk" key={d.instance} title={`${d.app} · ${d.kind}${d.port != null ? ` :${d.port}` : ""}`}>
-                <input
-                  type="checkbox"
-                  checked={chosen.has(d.instance)}
-                  onChange={() => toggle(d.instance)}
-                />
+                <input type="checkbox" checked={chosen.has(d.instance)} onChange={() => toggle(d.instance)} />
                 <span className="nm">{d.app}</span>
                 <small>
                   {d.kind}
@@ -348,19 +314,62 @@ export function StackCard({ snap, group, stack, onToast }: Props) {
               them.
             </p>
           ) : null}
+          {conflicts.length > 0 && (
+            <div className="ns-conflicts">
+              {conflicts.map(({ app: d, conflict }) => (
+                <div className="ns-conflict" key={d.instance}>
+                  <ConflictNotice
+                    app={d.app}
+                    conflict={conflict}
+                    busy={snap.stackBusy}
+                    onUse={() => {
+                      void (async () => {
+                        await actions.setPort(d.projectId, d.appId, conflict.free);
+                        actions.clearStackConflict(d.instance);
+                        await actions.startStack(group.id, selectedInstances);
+                      })();
+                    }}
+                    onEdit={() => setPortEdit(d.instance)}
+                  />
+                  {portEdit === d.instance ? <PortEdit app={d} label={group.label} autoFocus /> : null}
+                </div>
+              ))}
+            </div>
+          )}
+          {detected.length > 0 ? (
+            <div className="reuse-row">
+              <ReuseOption projects={reuseProjects} state={reuse} onChange={setReuse} disabled={snap.stackBusy} />
+            </div>
+          ) : null}
           <div className="row2">
             <button
               type="button"
               className="btn btn-primary sm"
-              disabled={snap.stackBusy || chosen.size === 0}
-              onClick={() => void actions.writeStack(group.id, detected.filter((d) => chosen.has(d.instance)).map((d) => d.app))}
+              disabled={selectedInstances.length === 0 || snap.stackBusy}
+              onClick={() => selectedInstances.length > 0 && void actions.startStack(group.id, selectedInstances)}
+            >
+              <i className={snap.stackBusy ? "ph ph-circle-notch spin" : "ph-fill ph-play"} />
+              Run selected
+            </button>
+            {activeSelected.length > 0 ? (
+              <button
+                type="button"
+                className="btn btn-ghost sm"
+                disabled={snap.stackBusy}
+                onClick={() => void actions.stopStack(group.id, selectedInstances)}
+              >
+                <i className="ph-fill ph-stop" />
+                Stop selected
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn btn-ghost sm"
+              disabled={selectedInstances.length === 0 || snap.stackBusy}
+              onClick={save}
             >
               <i className="ph ph-stack-plus" />
               Save as stack
-            </button>
-            <button type="button" className="btn btn-ghost sm" onClick={() => setPrompt(true)}>
-              <i className="ph ph-copy" />
-              Copy AI prompt…
             </button>
           </div>
         </div>
@@ -369,11 +378,18 @@ export function StackCard({ snap, group, stack, onToast }: Props) {
             <i className="ph ph-warning-circle" /> {snap.stackError}
           </p>
         ) : null}
-        {prompt && <PromptDialog prompt={aiPrompt(group, stack)} onClose={() => setPrompt(false)} onToast={onToast} />}
       </section>
     );
   }
 
+  const local = stack.source.kind === "local";
+  const repo = stack.source.repo;
+  const sourceText = local
+    ? "saved on this Spawner"
+    : `${repo ? `${repo}/` : ""}spawner.stack.json${stack.source.committed === false ? " · new, not committed" : ""}`;
+  const sourceTitle = local
+    ? "Saved by Spawner for this checkout; not written to the repo"
+    : (stack.source.file ?? sourceText);
   const live = stack.apps.filter((a) => isActive(snap.states[a.instance])).length;
   const opens = stack.apps.filter((a) => stack.open.includes(a.app) && isActive(snap.states[a.instance]));
   // The port editor needs every row; a busy port shows just its own row while folded, so the logs keep their room.
@@ -384,8 +400,8 @@ export function StackCard({ snap, group, stack, onToast }: Props) {
       <div className="st-h">
         <span className="st-title">Stack</span>
         <span className="st-name">{stack.name ?? "Spawner stack"}</span>
-        <span className="st-from" title={stack.source.file}>
-          {stack.source.repo}/spawner.stack.json{stack.source.committed ? "" : " · new, not committed"}
+        <span className="st-from" title={sourceTitle}>
+          {sourceText}
         </span>
         <span className="st-sum">
           {live ? `${live}/${stack.apps.length} running` : `${stack.apps.length} app${stack.apps.length === 1 ? "" : "s"} · ready`}
@@ -403,6 +419,8 @@ export function StackCard({ snap, group, stack, onToast }: Props) {
         <button
           type="button"
           className="btn btn-ghost sm"
+          aria-label={editing ? "Done editing ports" : "Edit ports"}
+          title={editing ? "Done editing ports" : "Edit ports"}
           aria-pressed={editing}
           onClick={() => {
             setFocus(null);
@@ -431,6 +449,7 @@ export function StackCard({ snap, group, stack, onToast }: Props) {
             editing={editing}
             focus={focus === app.instance}
             label={group.label}
+            local={local}
             worktree={group.id}
             onEditPort={() => {
               setFocus(app.instance);
@@ -444,13 +463,24 @@ export function StackCard({ snap, group, stack, onToast }: Props) {
         <p className="editfoot">
           <i className="ph ph-info" />
           A change here is an override for <b>{group.label}</b>, kept by Spawner and never committed. It applies at the
-          next start. Repo defaults live in <code>{stack.source.repo}/spawner.stack.json</code>; agents set the same
-          thing with <code>hub_set_port</code>.
+          next start.{" "}
+          {local ? (
+            <>
+              Stack defaults live in the local copy saved on this Spawner; agents set the same thing with{" "}
+              <code>hub_set_port</code>.
+            </>
+          ) : (
+            <>
+              Repo defaults live in <code>{repo ?? stack.label}/spawner.stack.json</code>; agents set the same thing with{" "}
+              <code>hub_set_port</code>.
+            </>
+          )}
         </p>
       )}
       {stack.missing.length > 0 && (
         <p className="st-missing">
-          <i className="ph ph-warning" /> Not in this worktree: {stack.missing.map((m) => `${m.repo}/${m.app}`).join(", ")}
+          <i className="ph ph-warning" /> Missing from the worktree and main checkout:{" "}
+          {stack.missing.map((app) => `${app.repo}/${app.app}`).join(", ")}
         </p>
       )}
       {snap.stackError ? (

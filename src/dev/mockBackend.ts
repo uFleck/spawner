@@ -791,14 +791,6 @@ export function installMock() {
       if (!group) throw new Error("unknown worktree");
       return resolveStack(group);
     },
-    write_stack: (a) => {
-      const group = findGroup(String(a.worktree ?? ""));
-      if (!group) throw new Error("unknown worktree");
-      const names = a.apps as string[] | null;
-      const apps = resolveStack(group).detected.filter((app) => !names || names.includes(app.app))
-        .map((app) => ({ repo: app.repo, app: app.appId }));
-      return commands.save_local_stack({ worktree: group.id, definition: { apps }, reuseProjectId: null });
-    },
     save_local_stack: async (a) => {
       await sleep(350);
       const group = findGroup(String(a.worktree ?? ""));

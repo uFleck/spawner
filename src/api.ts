@@ -341,8 +341,6 @@ export const api = {
   companionDismiss: (instanceId: string) => invoke<void>("companion_dismiss", { instance: instanceId }),
   /** The worktree's resolved stack: its local or manifest stack matched to this checkout's apps. */
   stack: (worktree: string) => invoke<ResolvedStack>("stack", { worktree }),
-  /** Writes spawner.stack.json from the worktree's detected service apps; refuses when one is already there. */
-  writeStack: (worktree: string, apps?: string[]) => invoke<ResolvedStack>("write_stack", { worktree, apps: apps ?? null }),
   /** Saves a stack on this Spawner for the worktree, optionally making it the default for new worktrees of one repo. */
   saveLocalStack: (worktree: string, definition: StackDefinition, reuseProjectId: string | null) =>
     invoke<ResolvedStack>("save_local_stack", { worktree, definition, reuseProjectId }),
