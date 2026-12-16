@@ -1,21 +1,26 @@
-//! `spawner.stack.json`: the committed stack of a worktree, resolved into what the stack card and the MCP tools show.
+//! A worktree's stack: saved locally in Spawner's app data, or a committed/legacy `spawner.stack.json`, resolved
+//! into what the stack card and the MCP tools show.
 //!
-//! The file names apps by repo and name (not ids), so a stack survives rescans: `{"apps":[{"repo":"bill","app":
-//! "Acme.Bill.API"}]}`. Ports come from the file, from detection, or from a per-checkout override saved in
-//! `ports.json` (never in a repo), so two worktrees of one repo can run side by side. A manifest entry may carry
-//! `env` with `{port}`/`{port:Other app}` placeholders, so moving one app's port moves the URL the others call it on.
+//! Definitions name apps by repo and name (not ids), so a stack survives rescans:
+//! `{"apps":[{"repo":"bill","app":"Acme.Bill.API"}]}`. Local stacks live in `stacks.json` in app data, never in a
+//! checkout: one stack per worktree, plus optional defaults per repository (`reuseProjectId`) for new worktrees of the
+//! same repo on this machine. Ports come from the local/default definition or the manifest, else detection, else a
+//! per-checkout override saved in `ports.json` (never in a repo), so two worktrees of one repo can run side by side. A
+//! definition entry may carry `env` with `{port}`/`{port:Other app}` placeholders, so moving one app's port moves the
+//! URL the others call it on.
 
 use crate::model::{AppDef, AppMode, Group, InstanceState, Program, Project, instance_id};
 use crate::runner::Hub;
 use crate::roots;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const FILE: &str = "spawner.stack.json";
+pub const STORED_FILE: &str = "stacks.json";
+const STORED_VERSION: u32 = 1;
 
 /// The app kinds that can be moved to another port, and how `apply_port` moves them. Everything else (tauri,
 /// dotnet-test, tasks) keeps the port it was detected with and is shown read-only.
@@ -27,9 +32,9 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 // ---------------------------------------------------------------------------------------------------------------
 // The file
 
-/// The manifest as written in a repo. Every field is checked, so a typo is an error on the stack card instead of a
+/// The manifest/definition as written. Every field is checked, so a typo is an error on the stack card instead of a
 /// silently ignored setting. `name`, `port`, `scheme`, `env` and `open` are optional.
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct StackFile {
     pub name: Option<String>,
@@ -38,7 +43,7 @@ pub struct StackFile {
     pub open: Vec<String>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Entry {
     pub repo: String,
@@ -47,6 +52,76 @@ pub struct Entry {
     pub scheme: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+}
+
+/// A stack saved in Spawner's app data, for one worktree. `reuse_project_id` is the own checkout the user chose to
+/// save a repository default for, so the card can show what new worktrees will inherit.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct SavedWorktree {
+    definition: StackFile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reuse_project_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct SavedDefault {
+    owner: String,
+    definition: StackFile,
+}
+
+/// `stacks.json`: local worktree stacks by stable worktree scope, and reusable defaults by stable repository identity.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredStacks {
+    #[serde(default = "stored_version")]
+    version: u32,
+    #[serde(default)]
+    worktrees: BTreeMap<String, SavedWorktree>,
+    #[serde(default)]
+    defaults: BTreeMap<String, SavedDefault>,
+    #[serde(skip)]
+    file: Option<PathBuf>,
+}
+
+fn stored_version() -> u32 {
+    STORED_VERSION
+}
+
+impl Default for StoredStacks {
+    fn default() -> Self {
+        Self { version: STORED_VERSION, worktrees: BTreeMap::new(), defaults: BTreeMap::new(), file: None }
+    }
+}
+
+impl StoredStacks {
+    /// Reads `file`; a missing or unreadable file is an empty set. Keeps the path so saves go back to it.
+    pub fn load(file: &Path) -> Self {
+        let mut stacks = match std::fs::read_to_string(file) {
+            Ok(text) => serde_json::from_str::<StoredStacks>(text.trim_start_matches('\u{feff}')).unwrap_or_else(|e| {
+                eprintln!("spawner: ignoring unreadable {}: {e}", file.display());
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        };
+        stacks.file = Some(file.to_path_buf());
+        stacks
+    }
+
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+}
+
+/// Writes beside the target and renames, so a crash mid-write never leaves half a `stacks.json`.
+pub fn save_stored(file: &Path, stacks: &StoredStacks) -> Result<(), String> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    let text = format!("{}\n", serde_json::to_string_pretty(stacks).map_err(|e| e.to_string())?);
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, file).map_err(|e| format!("cannot write {}: {e}", file.display()))
 }
 
 pub fn parse(text: &str) -> Result<StackFile, String> {
@@ -65,9 +140,15 @@ pub fn read(path: &Path) -> Result<StackFile, String> {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct StackSource {
+    /// `"local"` for a stack saved in Spawner's app data, `"manifest"` for a legacy `spawner.stack.json`.
+    pub kind: String,
     pub repo: String,
     pub file: String,
     pub committed: bool,
+    /// The own checkout repo default this stack was saved for or inherited from, when it was saved for reuse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reuse_project_id: Option<String>,
+    pub inherited: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -110,10 +191,13 @@ pub struct StackOut {
     pub branch: Option<String>,
     pub name: Option<String>,
     pub source: Option<StackSource>,
+    /// The raw editable definition behind `source`, for both local and legacy manifest stacks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub definition: Option<StackFile>,
     pub open: Vec<String>,
     pub apps: Vec<StackAppOut>,
     pub missing: Vec<MissingOut>,
-    /// Only without a manifest: the worktree's detected service apps, for "Use detected apps".
+    /// Only without a definition: the worktree's own service apps, for a one-off selection or saving a stack.
     pub detected: Vec<StackAppOut>,
 }
 
@@ -140,9 +224,21 @@ pub struct Stop {
 // ---------------------------------------------------------------------------------------------------------------
 // Resolution
 
-/// The stack of `worktree` (a group id or label, case-insensitive) with `overrides` applied. An invalid manifest is
-/// an error naming its file; a worktree without one comes back with `source: None` and its detected service apps.
-pub fn resolve(groups: &[Group], worktree: &str, overrides: &HashMap<String, u16>) -> Result<StackOut, String> {
+struct Effective {
+    definition: StackFile,
+    source: StackSource,
+}
+
+/// The stack of `worktree` (a group id or label, case-insensitive) with `overrides` applied. A saved worktree stack
+/// wins over a reusable repository default, which wins over a legacy `spawner.stack.json`. An invalid manifest is an
+/// error naming its file; a worktree without a definition comes back with `source: None` and its detected service apps
+/// (with saved port overrides applied).
+pub fn resolve(
+    groups: &[Group],
+    worktree: &str,
+    overrides: &HashMap<String, u16>,
+    stacks: &StoredStacks,
+) -> Result<StackOut, String> {
     let group = find_group(groups, worktree).ok_or_else(|| unknown(groups, worktree))?;
     let mut out = StackOut {
         worktree: group.id.clone(),
@@ -150,28 +246,26 @@ pub fn resolve(groups: &[Group], worktree: &str, overrides: &HashMap<String, u16
         branch: group.projects.iter().find_map(|p| p.branch.clone()),
         name: None,
         source: None,
+        definition: None,
         open: Vec::new(),
         apps: Vec::new(),
         missing: Vec::new(),
         detected: Vec::new(),
     };
-    let Some(found) = manifest(group)? else {
+    let Some(found) = effective_source(group, stacks)? else {
         out.detected = detected(group, overrides);
         return Ok(out);
     };
+    let Effective { definition, source } = found;
 
-    out.name = found.file.name.clone();
-    out.open = found.file.open.clone();
-    out.source = Some(StackSource {
-        repo: found.repo.clone(),
-        file: found.path.display().to_string(),
-        committed: committed(&found.path),
-    });
+    out.name = definition.name.clone();
+    out.open = definition.open.clone();
+    out.source = Some(source);
+    out.definition = Some(definition.clone());
 
     let mut declared: Vec<BTreeMap<String, String>> = Vec::new();
-    for entry in &found.file.apps {
-        let hit = resolve_entry(groups, group, &entry.repo, &entry.app);
-        let Some((project, owner, app)) = hit else {
+    for entry in &definition.apps {
+        let Some((project, owner, app)) = resolve_entry(groups, group, &entry.repo, &entry.app) else {
             out.missing.push(MissingOut { repo: entry.repo.clone(), app: entry.app.clone() });
             continue;
         };
@@ -197,47 +291,135 @@ pub fn resolve(groups: &[Group], worktree: &str, overrides: &HashMap<String, u16
     Ok(out)
 }
 
-/// `resolve` over the hub's last scan and saved overrides.
+/// `resolve` over the hub's last scan, local saved stacks and saved overrides.
 pub fn current(hub: &Arc<Hub>, worktree: &str) -> Result<StackOut, String> {
-    resolve(&hub.groups(), worktree, &hub.port_overrides())
+    let groups = hub.groups();
+    let stacks = hub.stacks();
+    resolve(&groups, worktree, &hub.port_overrides(), &stacks)
 }
 
-/// Writes `FILE` from the worktree's detected service apps, for "Use detected apps". `only` keeps the named apps
-/// (case-insensitive) so the card's checkboxes mean something; `None` keeps every service app. Refused when the file
-/// already exists, so a hand-written or committed stack is never overwritten.
+fn effective_source(group: &Group, stacks: &StoredStacks) -> Result<Option<Effective>, String> {
+    let stored_file = || stacks.file().map(|p| p.display().to_string()).unwrap_or_else(|| STORED_FILE.to_string());
+    let key = worktree_key(group);
+    if let Some(saved) = stacks.worktrees.get(&key) {
+        let anchor = saved
+            .reuse_project_id
+            .as_deref()
+            .and_then(|id| group.projects.iter().find(|project| project_matches_id(project, id)))
+            .filter(|project| stacks.defaults.get(&repo_key(project)).is_some_and(|saved| saved.owner == key));
+        return Ok(Some(Effective {
+            definition: saved.definition.clone(),
+            source: StackSource {
+                kind: "local".into(),
+                repo: anchor.or_else(|| group.projects.first()).map(|p| p.repo.clone()).unwrap_or_default(),
+                file: stored_file(),
+                committed: false,
+                reuse_project_id: anchor.map(|project| project.id.clone()),
+                inherited: false,
+            },
+        }));
+    }
+    for project in &group.projects {
+        if let Some(saved) = stacks.defaults.get(&repo_key(project)) {
+            return Ok(Some(Effective {
+                definition: saved.definition.clone(),
+                source: StackSource {
+                    kind: "local".into(),
+                    repo: project.repo.clone(),
+                    file: stored_file(),
+                    committed: false,
+                    reuse_project_id: Some(project.id.clone()),
+                    inherited: true,
+                },
+            }));
+        }
+    }
+    if let Some(found) = manifest(group)? {
+        let file = found.path.display().to_string();
+        let source = StackSource {
+            kind: "manifest".into(),
+            repo: found.repo,
+            file,
+            committed: committed(&found.path),
+            reuse_project_id: None,
+            inherited: false,
+        };
+        return Ok(Some(Effective { definition: found.file, source }));
+    }
+    Ok(None)
+}
+
+/// Saves a stack locally for the current worktree, and optionally as the default for future sibling worktrees of
+/// `reuse_project_id`'s repository. Never writes a checkout. Validation and the disk write happen under the hub's
+/// stacks lock, and a failed write leaves memory unchanged.
+pub fn save_local(
+    hub: &Arc<Hub>,
+    worktree: &str,
+    definition: StackFile,
+    reuse_project_id: Option<&str>,
+) -> Result<StackOut, String> {
+    if definition.apps.is_empty() || definition.apps.iter().any(|app| app.repo.trim().is_empty() || app.app.trim().is_empty()) {
+        return Err("Choose at least one stack app with a repository and app ID".into());
+    }
+    let groups = hub.groups();
+    let group = find_group(&groups, worktree).ok_or_else(|| unknown(&groups, worktree))?;
+    let reuse = reuse_project_id.map(str::trim).filter(|id| !id.is_empty());
+    let anchor = match reuse {
+        Some(id) => Some(
+            group
+                .projects
+                .iter()
+                .find(|p| project_matches_id(p, id))
+                .cloned()
+                .ok_or_else(|| format!("{id:?} is not a checkout of worktree {}", group.label))?,
+        ),
+        None => None,
+    };
+    let key = worktree_key(group);
+    let default_key = anchor.as_ref().map(repo_key);
+    let reuse_id = anchor.as_ref().map(|p| p.id.clone());
+    hub.update_stacks(|stacks| {
+        stacks.version = STORED_VERSION;
+        stacks.worktrees.insert(
+            key.clone(),
+            SavedWorktree { definition: definition.clone(), reuse_project_id: reuse_id.clone() },
+        );
+        stacks.defaults.retain(|repo, saved| saved.owner != key || Some(repo) == default_key.as_ref());
+        if let Some(default_key) = default_key {
+            stacks.defaults.insert(default_key, SavedDefault { owner: key, definition });
+        }
+        Ok(())
+    })?;
+    current(hub, worktree)
+}
+
+/// Compatibility shim for the old private `write_stack` IPC: saves the detected apps as a local worktree stack
+/// instead of writing `spawner.stack.json` into a checkout. `only` keeps the named apps (case-insensitive).
 pub fn write(hub: &Arc<Hub>, worktree: &str, only: Option<&[String]>) -> Result<StackOut, String> {
     let groups = hub.groups();
     let group = find_group(&groups, worktree).ok_or_else(|| unknown(&groups, worktree))?;
     if let Some(existing) = group.projects.iter().map(|p| Path::new(&p.path).join(FILE)).find(|p| p.exists()) {
         return Err(format!("{} already exists; edit it instead of writing a new one", existing.display()));
     }
-    let Some(target) = group.projects.first() else {
-        return Err(format!("{} has no checkout to write {} in", group.label, FILE));
-    };
     let picked = only.map(|names| names.iter().map(|n| n.to_lowercase()).collect::<Vec<_>>());
-    let apps: Vec<_> = group
+    let apps: Vec<Entry> = group
         .projects
         .iter()
         .flat_map(|p| p.apps.iter().filter(|a| a.mode == AppMode::Service).map(move |a| (p, a)))
         .filter(|(_, app)| picked.as_ref().is_none_or(|names| names.contains(&app.name.to_lowercase())))
-        .map(|(project, app)| {
-            let mut entry = serde_json::Map::new();
-            entry.insert("repo".into(), json!(project.repo));
-            entry.insert("app".into(), json!(app.name));
-            if let Some(port) = app.port {
-                entry.insert("port".into(), json!(port));
-            }
-            serde_json::Value::Object(entry)
+        .map(|(project, app)| Entry {
+            repo: project.repo.clone(),
+            app: app.name.clone(),
+            port: app.port,
+            scheme: None,
+            env: BTreeMap::new(),
         })
         .collect();
     if apps.is_empty() {
-        return Err(format!("no service apps detected in {}: write {} by hand", group.label, FILE));
+        return Err(format!("no service apps detected in {}: save a stack by hand", group.label));
     }
-    let doc = json!({ "name": group.label, "apps": apps });
-    let path = Path::new(&target.path).join(FILE);
-    let text = format!("{}\n", serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?);
-    std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    resolve(&hub.groups(), worktree, &hub.port_overrides())
+    let definition = StackFile { name: Some(group.label.clone()), apps, open: Vec::new() };
+    save_local(hub, worktree, definition, None)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -277,15 +459,15 @@ pub fn apply_port(app: &mut AppDef, port: u16, scheme: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// The scheme the worktree's manifest gives one app (`https`), so a per-app start reaches the same URL a stack start
-/// does. `None` when the worktree has no manifest, the app is not in it, or the file does not parse (the stack card
-/// reports that separately).
-pub fn scheme_of(groups: &[Group], project: &Project, app_id: &str) -> Option<String> {
+/// The scheme the worktree's resolved stack (local saved/default or legacy manifest) gives one app (`https`), so a
+/// per-app start reaches the same URL a stack start does. `None` when the worktree has no stack, the app is not in it,
+/// or its definition does not parse (the stack card reports that separately).
+pub fn scheme_of(groups: &[Group], stacks: &StoredStacks, project: &Project, app_id: &str) -> Option<String> {
     let app = project.apps.iter().find(|a| a.id == app_id)?;
     let group = groups.iter().find(|g| g.projects.iter().any(|p| p.id == project.id))?;
-    let found = manifest(group).ok().flatten()?;
+    let found = effective_source(group, stacks).ok().flatten()?;
     let entry = found
-        .file
+        .definition
         .apps
         .iter()
         .find(|e| e.repo.eq_ignore_ascii_case(&project.repo) && matches_app(&app.name, &app.id, &e.app))?;
@@ -383,9 +565,12 @@ fn env_for_start(app: &StackAppOut, cwd: &str, ports: &[(String, String, Option<
 
 /// Starts the selected apps of a worktree's stack concurrently and waits up to `wait` for each to be running (a
 /// service) or finished (a task). One app's failure never blocks the others: it comes back in that app's `Run`.
+/// Without a stack, explicit selectors start matching detected services. Selectors match an exact instance id first,
+/// then app names or ids case-insensitively.
 pub async fn start(hub: &Arc<Hub>, worktree: &str, only: Option<Vec<String>>, wait: Duration) -> Result<Vec<Run>, String> {
     let groups = hub.ensure_scanned().await;
-    let resolved = resolve(&groups, worktree, &hub.port_overrides())?;
+    let stacks = hub.stacks();
+    let resolved = resolve(&groups, worktree, &hub.port_overrides(), &stacks)?;
     let selectors = only.unwrap_or_default();
     let selected: Vec<&StackAppOut> = if resolved.source.is_some() {
         if selectors.is_empty() {
@@ -487,7 +672,9 @@ pub async fn start(hub: &Arc<Hub>, worktree: &str, only: Option<Vec<String>>, wa
 }
 
 /// Stops the service apps of a worktree's stack. `keep_shared` leaves the ones that run from a main checkout alone,
-/// because another worktree may still be using them.
+/// because another worktree may still be using them. With a stack, no selectors keeps the default of every service
+/// app; `apps` narrows it. Without a stack, selectors are required and match detected services; an absent or empty
+/// list stops nothing, so a caller can never stop every detected service by omission.
 pub async fn stop(
     hub: &Arc<Hub>,
     worktree: &str,
@@ -495,7 +682,8 @@ pub async fn stop(
     only: Option<Vec<String>>,
 ) -> Result<Vec<Stop>, String> {
     let groups = hub.ensure_scanned().await;
-    let resolved = resolve(&groups, worktree, &hub.port_overrides())?;
+    let stacks = hub.stacks();
+    let resolved = resolve(&groups, worktree, &hub.port_overrides(), &stacks)?;
     let selectors = only.unwrap_or_default();
     let selected: Vec<&StackAppOut> = if resolved.source.is_some() {
         if selectors.is_empty() {
@@ -698,11 +886,34 @@ fn committed(path: &Path) -> bool {
     cmd.output().is_ok_and(|o| o.status.success())
 }
 
-fn is_main_checkout(group: &Group, project: &Project) -> bool {
-    let dotgit = Path::new(&project.path).join(".git");
-    dotgit.is_dir() || (group.main && !dotgit.is_file())
+fn same_group(a: &Group, b: &Group) -> bool {
+    a.id == b.id && roots::key(&a.root_path) == roots::key(&b.root_path)
 }
 
+fn project_matches_id(project: &Project, id: &str) -> bool {
+    project.id == id || roots::key(&project.id) == roots::key(id)
+}
+
+/// A stable key for the worktree within this Spawner installation: its root and group id, so duplicate labels in other
+/// workspace roots never share a saved stack.
+fn worktree_key(group: &Group) -> String {
+    format!("{}::{}", group.root_id, group.label)
+}
+
+/// Whether a project is the main checkout of its own git repo. Non-git fixtures fall back to the legacy `main` group.
+fn is_main_checkout(group: &Group, project: &Project) -> bool {
+    let dotgit = Path::new(&project.path).join(".git");
+    if dotgit.is_dir() {
+        true
+    } else if dotgit.is_file() {
+        false
+    } else {
+        group.main
+    }
+}
+
+/// The common git directory normalized as an identity key, shared by every linked worktree of a repo. `None` for a
+/// folder that is not a git checkout.
 fn repo_identity(path: &Path) -> Option<String> {
     let dotgit = path.join(".git");
     let common = if dotgit.is_dir() {
@@ -725,6 +936,10 @@ fn repo_identity(path: &Path) -> Option<String> {
     Some(format!("git:{}", roots::key(&common.to_string_lossy())))
 }
 
+fn repo_key(project: &Project) -> String {
+    repo_identity(Path::new(&project.path)).unwrap_or_else(|| format!("path:{}", roots::key(&project.path)))
+}
+
 /// Finds the app in the worktree's own checkout first. When the repo is there but the app is not, or the repo is not
 /// checked out, falls back to that repo's real main checkout: same workspace root first, then a unique other root. A
 /// known git identity keeps an unrelated same-name repo from being picked.
@@ -739,7 +954,7 @@ fn main_checkout_for_app<'a>(
     let identity = identity.as_deref();
     let candidates: Vec<(&Project, &Group)> = groups
         .iter()
-        .filter(|group| group.id != current.id)
+        .filter(|group| !same_group(group, current))
         .flat_map(|group| {
             group
                 .projects
@@ -787,7 +1002,7 @@ fn resolve_entry<'a>(
 }
 
 fn checkout_of(group: &Group, owner: &Group) -> String {
-    match group.main || group.id != owner.id {
+    match group.main || !same_group(group, owner) {
         true => "main".into(),
         false => "worktree".into(),
     }
@@ -853,8 +1068,8 @@ fn app_out(
     }
 }
 
-/// The worktree's own service apps, for the no-stack card. Ports are the detected ones: an override only applies once
-/// the app is in a stack.
+/// The worktree's own service apps, for the no-stack card. Saved port overrides apply, with the detected port kept
+/// as `default_port`.
 fn detected(group: &Group, overrides: &HashMap<String, u16>) -> Vec<StackAppOut> {
     let checkout = if group.main { "main" } else { "worktree" };
     group
@@ -876,6 +1091,15 @@ fn detected(group: &Group, overrides: &HashMap<String, u16>) -> Vec<StackAppOut>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn resolve(groups: &[Group], id: &str, overrides: &HashMap<String, u16>) -> Result<StackOut, String> {
+        super::resolve(groups, id, overrides, &StoredStacks::default())
+    }
+
+    fn scheme_of(groups: &[Group], project: &Project, app_id: &str) -> Option<String> {
+        super::scheme_of(groups, &StoredStacks::default(), project, app_id)
+    }
+
     use crate::detect::dotnet::{self, Flavor};
     use crate::model::StepSpec;
     use crate::testutil::{app, TempDir};
@@ -1273,11 +1497,12 @@ mod tests {
         assert_eq!(out.apps[0].app, "Shop");
         assert!(out.source.is_some_and(|s| !s.committed));
 
-        let text = std::fs::read_to_string(tmp.path().join("shop").join(FILE)).unwrap();
-        let written = parse(&text).unwrap();
+        assert!(!tmp.path().join("shop").join(FILE).exists());
+        let written = out.definition.unwrap();
         assert_eq!(written.name.as_deref(), Some("PAYMENT-1"));
         assert_eq!((written.apps[0].repo.as_str(), written.apps[0].app.as_str()), ("shop", "Shop"));
 
+        tmp.file("shop/spawner.stack.json", &serde_json::to_string(&written).unwrap());
         let err = write(&hub, "PAYMENT-1", None).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
     }

@@ -886,7 +886,7 @@ async fn stack_worktree(hub: &Arc<Hub>, wanted: Option<&str>) -> Result<(Group, 
 }
 
 fn resolved(hub: &Arc<Hub>, groups: &[Group], group: &Group) -> Result<crate::stack::StackOut, String> {
-    crate::stack::resolve(groups, &group.id, &hub.port_overrides())
+    crate::stack::resolve(groups, &group.id, &hub.port_overrides(), &hub.stacks())
 }
 
 async fn get_stack(hub: &Arc<Hub>, a: GetStackArgs) -> Out {
@@ -894,10 +894,11 @@ async fn get_stack(hub: &Arc<Hub>, a: GetStackArgs) -> Out {
         Ok(found) => found,
         Err(e) => return bad(e),
     };
-    let stack = match resolved(hub, &groups, &group) {
+    let mut stack = match resolved(hub, &groups, &group) {
         Ok(stack) => stack,
         Err(e) => return bad(e),
     };
+    stack.definition = None;
     let mut text = serde_json::to_string_pretty(&stack).unwrap_or_default();
     if stack.source.is_none() {
         text.push_str(

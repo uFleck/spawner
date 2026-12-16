@@ -60,6 +60,8 @@ pub struct Hub {
     /// Port overrides by instance id (`project.id::app.id`), saved in `ports.json` in app data.
     ports: Mutex<HashMap<String, u16>>,
     ports_file: OnceLock<PathBuf>,
+    /// Locally saved stacks, kept in `stacks.json` in app data.
+    stacks: Mutex<crate::stack::StoredStacks>,
     groups: Mutex<Option<Vec<Group>>>,
     scan_lock: tokio::sync::Mutex<()>,
     live: Mutex<HashMap<String, Live>>,
@@ -94,6 +96,7 @@ impl Hub {
             ui_state_file: OnceLock::new(),
             ports: Mutex::new(HashMap::new()),
             ports_file: OnceLock::new(),
+            stacks: Mutex::new(crate::stack::StoredStacks::default()),
             groups: Mutex::new(None),
             scan_lock: tokio::sync::Mutex::new(()),
             live: Mutex::new(HashMap::new()),
@@ -148,6 +151,32 @@ impl Hub {
     /// The port overrides the user set for a checkout, by instance id.
     pub fn port_overrides(&self) -> HashMap<String, u16> {
         self.ports.lock().unwrap().clone()
+    }
+
+    /// Reads the locally saved stacks in `file` and saves later changes there. Without it they only change memory.
+    pub fn persist_stacks_to(&self, file: PathBuf) {
+        *self.stacks.lock().unwrap() = crate::stack::StoredStacks::load(&file);
+    }
+
+    /// A snapshot of the locally saved stacks, including the file later saves go to.
+    pub fn stacks(&self) -> crate::stack::StoredStacks {
+        self.stacks.lock().unwrap().clone()
+    }
+
+    /// Applies one synchronized read-modify-write to the saved stacks, writing the file before committing memory so
+    /// a failed write leaves them unchanged.
+    pub fn update_stacks(
+        &self,
+        change: impl FnOnce(&mut crate::stack::StoredStacks) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut stacks = self.stacks.lock().unwrap();
+        let mut next = stacks.clone();
+        change(&mut next)?;
+        if let Some(file) = next.file().map(Path::to_path_buf) {
+            crate::stack::save_stored(&file, &next)?;
+        }
+        *stacks = next;
+        Ok(())
     }
 
     /// Saves (`Some`) or clears (`None`) the port of one app. Saves before committing, so a failed write leaves
@@ -453,7 +482,8 @@ impl Hub {
         // A saved port override is applied to this copy, never to the app in the scan: starting again must not append
         // the flag twice, and a cleared override must go back to the detected port.
         if let Some(port) = self.port_overrides().get(&id).copied() {
-            let scheme = crate::stack::scheme_of(&self.groups(), &project, &app.id);
+            let stacks = self.stacks();
+            let scheme = crate::stack::scheme_of(&self.groups(), &stacks, &project, &app.id);
             if let Err(e) = crate::stack::apply_port(&mut app, port, scheme.as_deref().unwrap_or("http")) {
                 self.note(&id, format!("saved port override ignored: {e}"));
             }

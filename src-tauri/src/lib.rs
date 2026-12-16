@@ -255,16 +255,29 @@ fn logs_since(hub: State<'_, Arc<Hub>>, since: u64) -> Vec<LogLine> {
     hub.logs_since(since)
 }
 
-/// The stack card of a worktree: its `spawner.stack.json` resolved with the saved port overrides, or the detected
-/// service apps when it has none.
+/// The stack card of a worktree: its local saved stack, reusable repository default, or legacy `spawner.stack.json`
+/// resolved with the saved port overrides, or its detected service apps when it has no stack.
 #[tauri::command]
 async fn stack(hub: State<'_, Arc<Hub>>, worktree: String) -> Result<stack::StackOut, String> {
     hub.ensure_scanned().await;
     stack::current(hub.inner(), &worktree)
 }
 
-/// Writes `spawner.stack.json` with the worktree's detected service apps ("Use detected apps"). `apps` keeps only
-/// the ones ticked on the card.
+/// Saves a stack locally in Spawner for `worktree`, never in its checkout. With `reuseProjectId`, also saves it as
+/// the default for new worktrees of that project's repository on this machine.
+#[tauri::command]
+async fn save_local_stack(
+    hub: State<'_, Arc<Hub>>,
+    worktree: String,
+    definition: stack::StackFile,
+    reuse_project_id: Option<String>,
+) -> Result<stack::StackOut, String> {
+    hub.ensure_scanned().await;
+    stack::save_local(hub.inner(), &worktree, definition, reuse_project_id.as_deref())
+}
+
+/// Compatibility shim for the old "Use detected apps" IPC: saves the detected service apps locally for the worktree
+/// instead of writing `spawner.stack.json`. `apps` keeps only the ones ticked on the card.
 #[tauri::command]
 async fn write_stack(hub: State<'_, Arc<Hub>>, worktree: String, apps: Option<Vec<String>>) -> Result<stack::StackOut, String> {
     hub.ensure_scanned().await;
@@ -453,6 +466,8 @@ pub fn run() {
             let ports_file = data_file(app.handle(), PORTS_FILE)?;
             hub.read_ports_from(ports_file.clone());
             hub.persist_ports_to(ports_file);
+            let stacks_file = data_file(app.handle(), stack::STORED_FILE)?;
+            hub.persist_stacks_to(stacks_file);
             app.manage(hub.clone());
             app.manage(mcp_state.clone());
             let port_file = data_file(app.handle(), "mcp-port.txt")?;
@@ -511,6 +526,7 @@ pub fn run() {
             logs_since,
             clear_logs,
             stack,
+            save_local_stack,
             write_stack,
             set_port,
             free_port,
