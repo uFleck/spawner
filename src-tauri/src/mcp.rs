@@ -33,7 +33,7 @@ Use these tools instead of running dev servers or builds in a terminal, so the u
 If you know the app, select it directly by `app` and `path` (your working directory), or by `instance`. To discover apps, call hub_list_apps with `path` or `worktree`. Use `summary: true` if you only need worktree IDs. \
 hub_start waits until a service is running, or a task has finished, or it has failed, and returns the log lines from that run. Use hub_logs with `since_seq` to poll for new output. \
 The user also saves groups of apps as presets: hub_list_presets shows them, and hub_start_preset runs one in a worktree. \
-A worktree can also have a stack (its committed spawner.stack.json, with per-checkout port overrides): hub_get_stack shows it, hub_set_port moves one app's port, hub_start_stack runs the whole stack at once with the ports linked through its env, and hub_stop_stack stops it.";
+A worktree can have a stack saved locally in Spawner (optionally reused by new worktrees of that repo) or a committed/legacy spawner.stack.json, with per-checkout port overrides: hub_get_stack shows it, hub_set_port moves one app's port, hub_start_stack runs the saved stack or a selected set of detected apps at once with the ports linked through its env, and hub_stop_stack stops it.";
 
 /// Ports to try, best first. The last port that worked comes before the default so a client config
 /// that was written once keeps working; port 0 asks the OS for any free port, so binding cannot fail on a busy port.
@@ -247,7 +247,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "hub_get_stack",
-            "description": "The stack of a worktree: what its committed spawner.stack.json declares, resolved for this checkout. Each app shows its repo, checkout (\"worktree\", or \"main\" when the repo runs from the shared main checkout), kind, mode, resolved port and port_source (\"worktree\" override, \"repo\" manifest, \"detected\", \"none\"), default_port, url and the env the manifest links to other ports. `missing` lists entries the manifest names that Spawner cannot find. With no manifest, `detected` lists the worktree's service apps, which the user can turn into a stack with the window's Use detected apps.",
+            "description": "Returns the worktree's local stack, reusable repository default, or legacy manifest. Each app shows its checkout, port, URL, and linked environment. Missing apps could not be found in the worktree or the repository's main checkout. Without a saved stack, use the detected services to select apps for hub_start_stack.",
             "inputSchema": {"type": "object", "properties": {
                 "worktree": {"type": "string", "description": "Worktree id or label, such as \"PAYMENT-10138\" or \"main\". Case-insensitive."}
             }, "required": ["worktree"]}
@@ -871,8 +871,8 @@ fn presets_json(hub: &Hub, presets: &[Preset], groups: &[Group]) -> Value {
     json!({"presets": list})
 }
 
-/// The stack tools: a worktree's `spawner.stack.json` resolved, run and stopped. They share `crate::stack` with the
-/// Tauri commands, so an agent and the window see the same stack.
+/// The stack tools: a worktree's saved local stack or legacy `spawner.stack.json` resolved, run and stopped. They
+/// share `crate::stack` with the Tauri commands, so an agent and the window see the same stack.
 async fn stack_worktree(hub: &Arc<Hub>, wanted: Option<&str>) -> Result<(Group, Vec<Group>), String> {
     let groups = hub.ensure_scanned().await;
     let wanted = wanted.map(str::trim).filter(|w| !w.is_empty()).ok_or("name a worktree: hub_list_apps shows them.")?;
@@ -886,7 +886,8 @@ async fn stack_worktree(hub: &Arc<Hub>, wanted: Option<&str>) -> Result<(Group, 
 }
 
 fn resolved(hub: &Arc<Hub>, groups: &[Group], group: &Group) -> Result<crate::stack::StackOut, String> {
-    crate::stack::resolve(groups, &group.id, &hub.port_overrides(), &hub.stacks())
+    let stacks = hub.stacks();
+    crate::stack::resolve(groups, &group.id, &hub.port_overrides(), &stacks)
 }
 
 async fn get_stack(hub: &Arc<Hub>, a: GetStackArgs) -> Out {
@@ -902,7 +903,7 @@ async fn get_stack(hub: &Arc<Hub>, a: GetStackArgs) -> Out {
     let mut text = serde_json::to_string_pretty(&stack).unwrap_or_default();
     if stack.source.is_none() {
         text.push_str(
-            "\n\nNo stack yet: call hub_start_stack after the user adds spawner.stack.json, or ask them to press Use detected apps.",
+            "\n\nNo saved stack yet: start a selection from `detected` with hub_start_stack and its `apps` (names or instance ids), or ask the user to save a local stack in Spawner.",
         );
     }
     if !stack.missing.is_empty() {
@@ -1584,11 +1585,45 @@ mod tests {
         assert!(
             plain
                 .text
-                .contains("No stack yet: call hub_start_stack after the user adds spawner.stack.json, or ask them to press Use detected apps."),
+                .contains("No saved stack yet: start a selection from `detected` with hub_start_stack and its `apps` (names or instance ids), or ask the user to save a local stack in Spawner."),
             "{}",
             plain.text
         );
         assert!(plain.text.contains("\"detected\"") && plain.text.contains("\"Shop\""), "{}", plain.text);
+    }
+
+    #[tokio::test]
+    async fn the_stack_tools_read_a_locally_saved_stack_from_the_hub_store() {
+        use crate::testutil::TempDir;
+        let tmp = TempDir::new("mcp-local-stack");
+        let dir = tmp.path().join("dev/PAYMENT-1/shop").to_string_lossy().replace('\\', "/");
+        let mut web = app("Shop");
+        web.kind = "node".into();
+        let hub = Hub::new(Vec::new(), |_| {});
+        hub.persist_stacks_to(tmp.path().join("appdata/stacks.json"));
+        hub.set_groups(vec![Group {
+            id: "PAYMENT-1".into(),
+            label: "PAYMENT-1".into(),
+            root: None,
+            root_id: "c:/dev".into(),
+            root_path: "C:/dev".into(),
+            main: false,
+            projects: vec![Project { id: dir.clone(), repo: "shop".into(), path: dir, branch: None, apps: vec![web] }],
+        }]);
+        let definition = crate::stack::parse(
+            r#"{"name":"Local Shop","apps":[{"repo":"shop","app":"Shop","port":47100,"scheme":"https"}],"open":["Shop"]}"#,
+        )
+        .unwrap();
+        let saved = crate::stack::save_local(&hub, "PAYMENT-1", definition, None).unwrap();
+        assert_eq!(saved.source.expect("local source").kind, "local");
+
+        let out = get_stack(&hub, GetStackArgs { worktree: Some("PAYMENT-1".into()) }).await;
+        assert!(!out.error, "{}", out.text);
+        assert!(out.text.contains("\"kind\": \"local\""), "{}", out.text);
+        assert!(!out.text.contains("\"definition\""), "{}", out.text);
+        assert!(out.text.contains("\"port\": 47100"), "{}", out.text);
+        assert!(out.text.contains("https://localhost:47100"), "{}", out.text);
+        assert!(!out.text.contains("No saved stack yet"), "{}", out.text);
     }
 
     #[test]
