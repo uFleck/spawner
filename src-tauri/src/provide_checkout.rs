@@ -112,3 +112,76 @@ fn workspace_directory(workspace: &str) -> String {
         });
     format!("{hash:016x}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Root;
+    use crate::testutil::{TempDir, git};
+
+    #[tokio::test]
+    async fn provides_a_shared_default_branch_checkout_and_persists_it() {
+        let tmp = TempDir::new("provide-stack-checkout");
+        let source = tmp.dir("workspace/bill");
+        git(&source, &["init", "-b", "main"]);
+        tmp.file(
+            "workspace/bill/package.json",
+            r#"{"name":"bill","scripts":{"dev":"node server.js"}}"#,
+        );
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-m", "Bill API"]);
+        git(&source, &["switch", "-c", "feature"]);
+        tmp.file(
+            "workspace/bill/package.json",
+            r#"{"name":"branch-only","scripts":{"dev":"node server.js"}}"#,
+        );
+        git(&source, &["commit", "-am", "Change branch app"]);
+
+        tmp.file(
+            "workspace/account/package.json",
+            r#"{"name":"account","scripts":{"dev":"node server.js"}}"#,
+        );
+        tmp.file(
+            "workspace/account/spawner.stack.json",
+            r#"{"apps":[{"repo":"bill","app":"bill:dev"}]}"#,
+        );
+        let configured = Root {
+            path: tmp.path().join("workspace").to_string_lossy().into_owned(),
+            label: Some("Workspace".into()),
+            stack_checkout_for: None,
+        };
+        let roots_file = tmp.path().join("roots.json");
+        let hub = Hub::new(vec![configured], |_| {});
+        hub.persist_roots_to(roots_file.clone());
+        hub.ensure_scanned().await;
+        assert_eq!(stack::current(&hub, "Workspace").unwrap().missing.len(), 1);
+
+        let checkout_dir = tmp.path().join("data/stack-checkouts");
+        let resolved = provide(&hub, &checkout_dir, "Workspace", "bill", None)
+            .await
+            .unwrap();
+        assert!(resolved.missing.is_empty());
+        assert!(resolved.apps[0].shared);
+        assert_ne!(
+            roots::key(&resolved.apps[0].project_id),
+            roots::key(&source.to_string_lossy())
+        );
+        assert!(
+            std::fs::read_to_string(source.join("package.json"))
+                .unwrap()
+                .contains("branch-only")
+        );
+
+        let restarted = Hub::new(roots::load(&roots_file, None), |_| {});
+        restarted.ensure_scanned().await;
+        let after_restart = stack::current(&restarted, "Workspace").unwrap();
+        assert_eq!(after_restart.apps[0].instance, resolved.apps[0].instance);
+
+        restarted.remove_root(&resolved.apps[0].project_id).unwrap();
+        restarted.rescan().await;
+        let readded = provide(&restarted, &checkout_dir, "Workspace", "bill", None)
+            .await
+            .unwrap();
+        assert_eq!(readded.apps[0].instance, resolved.apps[0].instance);
+    }
+}

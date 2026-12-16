@@ -97,7 +97,13 @@ Group ids stay as they are (`PAYMENT-9986`, `main`) unless two folders produce t
 
 ## Stacks and ports
 
-A worktree with an open PR is listed first in the sidebar (**In review**, read from `gh pr list`), and opening a worktree shows its stack: the apps a reviewer needs to run and test the branch. A repo declares it in `spawner.stack.json` at its root, committed like any other file:
+A worktree with an open PR is listed first in the sidebar (**In review**, read from `gh pr list`). Open a worktree, select detected services and run the selection right away. **Save as stack** keeps the selection in `stacks.json` in Spawner's app data. You can reuse a saved stack in new worktrees of a repository on this machine.
+
+Spawner looks for each app in the worktree first, then in the repo's main checkout. Apps started from main are shared across worktrees. Port overrides stay in `ports.json` and apply to the checkout an app actually runs from. Stack environment values can reference `{port:<app name>}`, `{port}` and `{cwd}` so linked apps follow port changes.
+
+If an app is still missing, **Provide main checkout** creates a separate copy of the repository's default branch in Spawner's app data. Supply a Git URL if Spawner cannot find the repository locally. Spawner adds the checkout to the scan and resolves the stack again.
+
+Spawner also reads existing `spawner.stack.json` files when there is no saved stack. You can save a local copy from the stack editor. An existing manifest looks like this:
 
 ```json
 {
@@ -116,12 +122,7 @@ A worktree with an open PR is listed first in the sidebar (**In review**, read f
 }
 ```
 
-- `repo` is the repo's folder name. An app from a repo the worktree does not hold runs from that repo's main checkout, shared with other worktrees.
-- `port` is the repo default. Changing a port in the window (Edit ports) or with `hub_set_port` saves an override for that one checkout in `ports.json` in the app data directory; it is never written to the manifest or committed.
-- `env` links apps: `{port:<app name>}` is the other app's resolved port, `{port}` the app's own, `{cwd}` its folder, so a moved port follows. An unknown name is an error at start.
 - Only `iis-express`, `dotnet-run`, `vite`, `next`, `react` and `node` services take a port. Tauri apps and tasks cannot; leave `port` out for them.
-
-A repo without a manifest shows the apps Spawner detected, with the ones already running ticked; **Save as stack** writes the ones you keep to `spawner.stack.json`, and **Copy AI prompt…** previews the schema handed to an agent, with a copy button. Stacks replace the old presets: the window no longer shows a Presets section, and the preset tools below still read what earlier versions saved.
 
 The **All apps & logs** tree reads folder first: each scan folder, the worktrees it holds, then each worktree's projects and apps.
 
@@ -152,7 +153,7 @@ The status bar shows the port, and clicking it opens the setup guide. The guide 
 | `hub_list_presets` | Presets saved by an earlier Spawner, with the worktrees each can run in and how its apps resolve there. The window itself no longer shows presets; stacks replaced them. |
 | `hub_start_preset` | Starts every app of a saved preset concurrently, in its own worktree or the `worktree` given. Apps whose repo the worktree lacks run from main. |
 | `hub_stop_preset` | Stops the active apps of a saved preset. |
-| `hub_get_stack` | A worktree's stack resolved for its checkout: each app's repo, checkout (`worktree`, or `main` when shared), port and `port_source`, default port, URL and linked env. Without a manifest, `detected` lists the service apps that could make one. |
+| `hub_get_stack` | A worktree's stack resolved for its checkout, with each app's repo, checkout, port, URL and linked environment. When there is no stack, `detected` lists the services you can run. |
 | `hub_set_port` | Saves one stack app's port as an override for that checkout (`port: null` clears it). Refused for kinds that cannot take a port. |
 | `hub_start_stack` | Starts every service app of the stack concurrently with the saved ports and linked env, reusing running ones; one app's failure does not stop the others. |
 | `hub_stop_stack` | Stops the stack's running apps. `keep_shared` (default true) leaves the apps that run from a main checkout. |
