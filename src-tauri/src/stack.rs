@@ -7,6 +7,7 @@
 
 use crate::model::{AppDef, AppMode, Group, InstanceState, Program, Project, instance_id};
 use crate::runner::Hub;
+use crate::roots;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -143,7 +144,6 @@ pub struct Stop {
 /// an error naming its file; a worktree without one comes back with `source: None` and its detected service apps.
 pub fn resolve(groups: &[Group], worktree: &str, overrides: &HashMap<String, u16>) -> Result<StackOut, String> {
     let group = find_group(groups, worktree).ok_or_else(|| unknown(groups, worktree))?;
-    let main = groups.iter().find(|g| g.main && g.id != group.id);
     let mut out = StackOut {
         worktree: group.id.clone(),
         label: group.label.clone(),
@@ -156,7 +156,7 @@ pub fn resolve(groups: &[Group], worktree: &str, overrides: &HashMap<String, u16
         detected: Vec::new(),
     };
     let Some(found) = manifest(group)? else {
-        out.detected = detected(group);
+        out.detected = detected(group, overrides);
         return Ok(out);
     };
 
@@ -170,9 +170,7 @@ pub fn resolve(groups: &[Group], worktree: &str, overrides: &HashMap<String, u16
 
     let mut declared: Vec<BTreeMap<String, String>> = Vec::new();
     for entry in &found.file.apps {
-        let hit = find_project(group, main, &entry.repo).and_then(|(project, owner)| {
-            project.apps.iter().find(|a| matches_app(&a.name, &a.id, &entry.app)).map(|app| (project, owner, app))
-        });
+        let hit = resolve_entry(groups, group, &entry.repo, &entry.app);
         let Some((project, owner, app)) = hit else {
             out.missing.push(MissingOut { repo: entry.repo.clone(), app: entry.app.clone() });
             continue;
@@ -388,20 +386,33 @@ fn env_for_start(app: &StackAppOut, cwd: &str, ports: &[(String, String, Option<
 pub async fn start(hub: &Arc<Hub>, worktree: &str, only: Option<Vec<String>>, wait: Duration) -> Result<Vec<Run>, String> {
     let groups = hub.ensure_scanned().await;
     let resolved = resolve(&groups, worktree, &hub.port_overrides())?;
-    if resolved.source.is_none() {
-        return Err("no spawner.stack.json: use write_stack or add one".into());
-    }
-    let names = only.as_deref().unwrap_or_default();
-    let selected: Vec<&StackAppOut> = match names.is_empty() {
-        true => resolved.apps.iter().filter(|a| a.mode == mode_str(AppMode::Service)).collect(),
-        false => resolved.apps.iter().filter(|a| names.iter().any(|n| matches_app(&a.app, &a.app_id, n))).collect(),
+    let selectors = only.unwrap_or_default();
+    let selected: Vec<&StackAppOut> = if resolved.source.is_some() {
+        if selectors.is_empty() {
+            resolved.apps.iter().filter(|a| a.mode == mode_str(AppMode::Service)).collect()
+        } else {
+            select_apps(&resolved.apps, &selectors)
+        }
+    } else {
+        if selectors.is_empty() {
+            return Err(format!("no saved stack for {}: choose detected apps to start, or save a stack", resolved.label));
+        }
+        select_apps(&resolved.detected, &selectors)
     };
     if selected.is_empty() {
-        let known: Vec<&str> = resolved.apps.iter().map(|a| a.app.as_str()).collect();
-        return Err(format!("no app to start in the stack of {} (it has: {})", resolved.label, known.join(", ")));
+        let (what, known): (&str, Vec<&str>) = match resolved.source.is_some() {
+            true => ("the stack", resolved.apps.iter().map(|a| a.app.as_str()).collect()),
+            false => ("the detected apps", resolved.detected.iter().map(|a| a.app.as_str()).collect()),
+        };
+        return Err(format!("no app to start in {what} of {} (it has: {})", resolved.label, known.join(", ")));
     }
 
-    let ports: Vec<(String, String, Option<u16>)> = resolved.apps.iter().map(|a| (a.app.clone(), a.app_id.clone(), a.port)).collect();
+    let ports: Vec<(String, String, Option<u16>)> = resolved
+        .apps
+        .iter()
+        .chain(resolved.detected.iter())
+        .map(|a| (a.app.clone(), a.app_id.clone(), a.port))
+        .collect();
     let states = hub.states();
     let mut runs: Vec<Run> = Vec::with_capacity(selected.len());
     let mut pending: Vec<(usize, String, bool)> = Vec::new();
@@ -477,16 +488,44 @@ pub async fn start(hub: &Arc<Hub>, worktree: &str, only: Option<Vec<String>>, wa
 
 /// Stops the service apps of a worktree's stack. `keep_shared` leaves the ones that run from a main checkout alone,
 /// because another worktree may still be using them.
-pub async fn stop(hub: &Arc<Hub>, worktree: &str, keep_shared: bool) -> Result<Vec<Stop>, String> {
+pub async fn stop(
+    hub: &Arc<Hub>,
+    worktree: &str,
+    keep_shared: bool,
+    only: Option<Vec<String>>,
+) -> Result<Vec<Stop>, String> {
     let groups = hub.ensure_scanned().await;
     let resolved = resolve(&groups, worktree, &hub.port_overrides())?;
-    if resolved.source.is_none() {
-        return Err("no spawner.stack.json: use write_stack or add one".into());
-    }
+    let selectors = only.unwrap_or_default();
+    let selected: Vec<&StackAppOut> = if resolved.source.is_some() {
+        if selectors.is_empty() {
+            resolved.apps.iter().filter(|a| a.mode == mode_str(AppMode::Service)).collect()
+        } else {
+            let matched = select_apps(&resolved.apps, &selectors);
+            if matched.is_empty() {
+                let known: Vec<&str> = resolved.apps.iter().map(|a| a.app.as_str()).collect();
+                return Err(format!("no app to stop in the stack of {} (it has: {})", resolved.label, known.join(", ")));
+            }
+            matched.into_iter().filter(|a| a.mode == mode_str(AppMode::Service)).collect()
+        }
+    } else {
+        if selectors.is_empty() {
+            return Err(format!(
+                "no saved stack for {}: choose detected apps to stop so other services are left running",
+                resolved.label
+            ));
+        }
+        let matched = select_apps(&resolved.detected, &selectors);
+        if matched.is_empty() {
+            let known: Vec<&str> = resolved.detected.iter().map(|a| a.app.as_str()).collect();
+            return Err(format!("no app to stop in the detected apps of {} (it has: {})", resolved.label, known.join(", ")));
+        }
+        matched
+    };
     let states = hub.states();
     let mut out = Vec::new();
     let mut waiting = Vec::new();
-    for app in resolved.apps.iter().filter(|a| a.mode == mode_str(AppMode::Service)) {
+    for app in selected {
         let id = instance_id(&app.project_id, &app.app_id);
         if keep_shared && app.shared {
             out.push(Stop { app: app.app.clone(), instance: id, stopped: false });
@@ -659,17 +698,127 @@ fn committed(path: &Path) -> bool {
     cmd.output().is_ok_and(|o| o.status.success())
 }
 
-/// The project holding `repo`: the worktree's own checkout first, else the main one (`owner` says which).
-fn find_project<'a>(group: &'a Group, main: Option<&'a Group>, repo: &str) -> Option<(&'a Project, &'a Group)> {
-    let find = |g: &'a Group| g.projects.iter().find(|p| same(&p.repo, repo)).map(|p| (p, g));
-    find(group).or_else(|| main.and_then(find))
+fn is_main_checkout(group: &Group, project: &Project) -> bool {
+    let dotgit = Path::new(&project.path).join(".git");
+    dotgit.is_dir() || (group.main && !dotgit.is_file())
+}
+
+fn repo_identity(path: &Path) -> Option<String> {
+    let dotgit = path.join(".git");
+    let common = if dotgit.is_dir() {
+        std::fs::canonicalize(&dotgit).ok()?
+    } else if dotgit.is_file() {
+        let text = std::fs::read_to_string(&dotgit).ok()?;
+        let raw = text.lines().find_map(|line| line.trim().strip_prefix("gitdir:").map(str::trim))?;
+        let raw = Path::new(raw);
+        let gitdir = if raw.is_absolute() { raw.to_path_buf() } else { path.join(raw) };
+        let gitdir = std::fs::canonicalize(gitdir).ok()?;
+        let parent = gitdir.parent()?;
+        if parent.file_name().and_then(|name| name.to_str()) == Some("worktrees") {
+            parent.parent()?.to_path_buf()
+        } else {
+            gitdir
+        }
+    } else {
+        return None;
+    };
+    Some(format!("git:{}", roots::key(&common.to_string_lossy())))
+}
+
+/// Finds the app in the worktree's own checkout first. When the repo is there but the app is not, or the repo is not
+/// checked out, falls back to that repo's real main checkout: same workspace root first, then a unique other root. A
+/// known git identity keeps an unrelated same-name repo from being picked.
+fn main_checkout_for_app<'a>(
+    groups: &'a [Group],
+    current: &Group,
+    own: Option<&Project>,
+    repo: &str,
+    app: &str,
+) -> Option<(&'a Project, &'a Group)> {
+    let identity = own.and_then(|project| repo_identity(Path::new(&project.path)));
+    let identity = identity.as_deref();
+    let candidates: Vec<(&Project, &Group)> = groups
+        .iter()
+        .filter(|group| group.id != current.id)
+        .flat_map(|group| {
+            group
+                .projects
+                .iter()
+                .filter(move |project| {
+                    is_main_checkout(group, project)
+                        && match identity {
+                            Some(id) => repo_identity(Path::new(&project.path)).as_deref() == Some(id),
+                            None => same(&project.repo, repo),
+                        }
+                        && project.apps.iter().any(|a| matches_app(&a.name, &a.id, app))
+                })
+                .map(move |project| (project, group))
+        })
+        .collect();
+    let current_root = roots::key(&current.root_path);
+    let same_root: Vec<(&Project, &Group)> = candidates
+        .iter()
+        .filter(|(_, group)| roots::key(&group.root_path) == current_root)
+        .copied()
+        .collect();
+    if !same_root.is_empty() {
+        return (same_root.len() == 1).then(|| same_root[0]);
+    }
+    (candidates.len() == 1).then(|| candidates[0])
+}
+
+fn resolve_entry<'a>(
+    groups: &'a [Group],
+    group: &'a Group,
+    repo: &str,
+    app: &str,
+) -> Option<(&'a Project, &'a Group, &'a AppDef)> {
+    if let Some(project) = group.projects.iter().find(|p| same(&p.repo, repo)) {
+        if let Some(found) = project.apps.iter().find(|a| matches_app(&a.name, &a.id, app)) {
+            return Some((project, group, found));
+        }
+        let (main_project, main_group) = main_checkout_for_app(groups, group, Some(project), repo, app)?;
+        let found = main_project.apps.iter().find(|a| matches_app(&a.name, &a.id, app))?;
+        return Some((main_project, main_group, found));
+    }
+    let (main_project, main_group) = main_checkout_for_app(groups, group, None, repo, app)?;
+    let found = main_project.apps.iter().find(|a| matches_app(&a.name, &a.id, app))?;
+    Some((main_project, main_group, found))
 }
 
 fn checkout_of(group: &Group, owner: &Group) -> String {
-    match group.main || owner.id != group.id {
+    match group.main || group.id != owner.id {
         true => "main".into(),
         false => "worktree".into(),
     }
+}
+
+/// Selector matching for a stack start/stop: an exact instance id wins over app name/id matching, so a selection can
+/// target one of two apps with the same name.
+fn select_apps<'a>(apps: &'a [StackAppOut], selectors: &[String]) -> Vec<&'a StackAppOut> {
+    let mut chosen = vec![false; apps.len()];
+    for selector in selectors {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            continue;
+        }
+        let mut exact = false;
+        for (i, app) in apps.iter().enumerate() {
+            if app.instance.eq_ignore_ascii_case(selector) {
+                chosen[i] = true;
+                exact = true;
+            }
+        }
+        if exact {
+            continue;
+        }
+        for (i, app) in apps.iter().enumerate() {
+            if matches_app(&app.app, &app.app_id, selector) {
+                chosen[i] = true;
+            }
+        }
+    }
+    apps.iter().enumerate().filter(|(i, _)| chosen[*i]).map(|(_, app)| app).collect()
 }
 
 /// One row of the stack card. The caller already knows every field, and grouping them would only move the arguments
@@ -706,17 +855,20 @@ fn app_out(
 
 /// The worktree's own service apps, for the no-stack card. Ports are the detected ones: an override only applies once
 /// the app is in a stack.
-fn detected(group: &Group) -> Vec<StackAppOut> {
+fn detected(group: &Group, overrides: &HashMap<String, u16>) -> Vec<StackAppOut> {
     let checkout = if group.main { "main" } else { "worktree" };
     group
         .projects
         .iter()
         .flat_map(|project| {
-            project
-                .apps
-                .iter()
-                .filter(|app| app.mode == AppMode::Service)
-                .map(move |app| app_out(group, project, app, checkout, "http", app.port, if app.port.is_some() { "detected" } else { "none" }, app.port))
+            project.apps.iter().filter(|app| app.mode == AppMode::Service).map(move |app| {
+                let key = instance_id(&project.id, &app.id);
+                let (port, source) = match overrides.get(&key).copied() {
+                    Some(port) => (Some(port), "worktree"),
+                    None => (app.port, if app.port.is_some() { "detected" } else { "none" }),
+                };
+                app_out(group, project, app, checkout, "http", port, source, app.port)
+            })
         })
         .collect()
 }
@@ -1027,7 +1179,7 @@ mod tests {
         assert!(again[0].reused, "an app that is already running is left alone: {again:?}");
         assert_eq!(again[0].state, "running");
 
-        let stopped = stop(&hub, "PAYMENT-1", false).await.unwrap();
+        let stopped = stop(&hub, "PAYMENT-1", false, None).await.unwrap();
         assert!(stopped.iter().any(|s| s.app == "Shop" && s.stopped), "{stopped:?}");
         hub.stop_all();
     }
@@ -1066,9 +1218,9 @@ mod tests {
         let hub = Hub::new(Vec::new(), |_| {});
         hub.set_groups(worktree_and_main());
         let err = start(&hub, "PAYMENT-10138", None, Duration::from_secs(1)).await.unwrap_err();
-        assert!(err.contains("no spawner.stack.json"), "{err}");
-        let err = stop(&hub, "PAYMENT-10138", true).await.unwrap_err();
-        assert!(err.contains("no spawner.stack.json"), "{err}");
+        assert!(err.contains("no saved stack"), "{err}");
+        let err = stop(&hub, "PAYMENT-10138", true, None).await.unwrap_err();
+        assert!(err.contains("no saved stack"), "{err}");
     }
 
     #[tokio::test]
@@ -1098,7 +1250,7 @@ mod tests {
         let runs = start(&hub, "PAYMENT-1", None, Duration::from_secs(20)).await.unwrap();
         assert_eq!(runs.iter().map(|r| r.state.as_str()).collect::<Vec<_>>(), ["running", "running"], "{runs:?}");
 
-        let stopped = stop(&hub, "PAYMENT-1", true).await.unwrap();
+        let stopped = stop(&hub, "PAYMENT-1", true, None).await.unwrap();
         let of = |name: &str| stopped.iter().find(|s| s.app == name).cloned().expect(name);
         assert!(of("Account").stopped, "the worktree's own app stops: {stopped:?}");
         assert!(!of("Bill").stopped, "the shared main-checkout app is left running: {stopped:?}");
@@ -1129,4 +1281,50 @@ mod tests {
         let err = write(&hub, "PAYMENT-1", None).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
     }
+
+    fn git_repo(tmp: &TempDir, rel: &str) -> PathBuf {
+        use crate::testutil::git;
+        let dir = tmp.dir(rel);
+        tmp.file(&format!("{rel}/README.txt"), "seed");
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    fn git_worktree(tmp: &TempDir, main: &Path, branch: &str) -> String {
+        let path = tmp.dir("worktrees").join(branch).join("shop");
+        crate::testutil::git(main, &["worktree", "add", "-q", "-b", branch, &path_string(&path)]);
+        path_string(&path)
+    }
+
+    fn path_string(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn a_worktree_missing_bill_api_uses_the_same_repos_main_checkout() {
+        let tmp = TempDir::new("stack-main-fallback");
+        let main = git_repo(&tmp, "workspace/bill");
+        let linked = git_worktree(&tmp, &main, "PAYMENT-1");
+        let unrelated = path_string(&git_repo(&tmp, "other/bill"));
+        let api = node_app("RedeHost.Bill.API", "dotnet-run", Some(49100));
+        let own = node_app("Both", "node", Some(49001));
+        let main_path = path_string(&main);
+        let groups = vec![
+            group("other", true, vec![project(&unrelated, "bill", vec![api.clone()])]),
+            group("workspace", false, vec![project(&main_path, "bill", vec![api, own.clone()])]),
+            group("PAYMENT-1", false, vec![project(&linked, "bill", vec![own])]),
+        ];
+        let hub = Hub::new(Vec::new(), |_| {});
+        hub.set_groups(groups);
+        std::fs::write(Path::new(&linked).join(FILE), r#"{"apps":[{"repo":"bill","app":"RedeHost.Bill.API"},{"repo":"bill","app":"Both"}]}"#).unwrap();
+        let out = current(&hub, "PAYMENT-1").unwrap();
+        assert!(out.missing.is_empty());
+        assert_eq!(out.apps[0].project_id, main_path);
+        assert!(out.apps[0].shared);
+        assert_eq!(out.apps[1].project_id, linked);
+        assert!(!out.apps[1].shared);
+    }
+
 }
