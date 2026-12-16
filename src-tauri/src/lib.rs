@@ -289,8 +289,13 @@ async fn start_stack(hub: State<'_, Arc<Hub>>, worktree: String, apps: Option<Ve
 }
 
 #[tauri::command]
-async fn stop_stack(hub: State<'_, Arc<Hub>>, worktree: String, keep_shared: Option<bool>) -> Result<Vec<stack::Stop>, String> {
-    stack::stop(hub.inner(), &worktree, keep_shared.unwrap_or(false)).await
+async fn stop_stack(
+    hub: State<'_, Arc<Hub>>,
+    worktree: String,
+    keep_shared: Option<bool>,
+    apps: Option<Vec<String>>,
+) -> Result<Vec<stack::Stop>, String> {
+    stack::stop(hub.inner(), &worktree, keep_shared.unwrap_or(false), apps).await
 }
 
 /// The open PRs of every repo in the scan, for the rail's "In review" section. Read-only, and cached per repo.

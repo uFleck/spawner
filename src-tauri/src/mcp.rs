@@ -263,10 +263,10 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "hub_start_stack",
-            "description": "Build and start every service app of a worktree's stack, concurrently, after applying the saved ports and the manifest's linked env ({port:Other app}). An app that is already running is reused. Waits like hub_start: until each service is running or has failed, up to timeout_seconds. One app's failure (a busy port, for instance) does not stop the others. Returns one compact line per app.",
+            "description": "Build and start every service app of a worktree's stack, concurrently, after applying the saved ports and the stack's linked env ({port:Other app}). An app that is already running is reused. On a worktree with no saved stack, pass `apps` to run matching detected services immediately without saving a stack; with no apps it fails. `apps` matches exact instance ids first, then app names or ids case-insensitively. Waits like hub_start: until each service is running or has failed, up to timeout_seconds. One app's failure (a busy port, for instance) does not stop the others. Returns one compact line per app.",
             "inputSchema": {"type": "object", "properties": {
                 "worktree": {"type": "string", "description": "Worktree id or label, such as \"PAYMENT-10138\". Case-insensitive."},
-                "apps": {"type": "array", "items": {"type": "string"}, "description": "Only these apps, by the names hub_get_stack lists. Default: every service app of the stack."},
+                "apps": {"type": "array", "items": {"type": "string"}, "description": "Only these apps, by the names or exact instance ids hub_get_stack lists. Default: every service app of a saved stack; required to start detected apps when no stack is saved."},
                 "wait": {"type": "boolean", "description": "Wait for each app to be running or failed. Default true."},
                 "timeout_seconds": {"type": "integer", "description": "How long to wait. Default 180."},
                 "log_lines": {"type": "integer", "description": "Log lines to add under a failed app. Default 40."}
@@ -274,9 +274,10 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "hub_stop_stack",
-            "description": "Stop every running service app of a worktree's stack and wait for them to exit. keep_shared (default true) leaves the apps that run from a main checkout, since another worktree's stack may still be using them; pass false to stop those too.",
+            "description": "Stop running service apps and wait for them to exit. On a saved stack, default: every service app; pass `apps` (names or exact instance ids from hub_get_stack) to stop only those. On a worktree with no saved stack, `apps` is required and stops only matching detected services; an absent or empty list stops nothing. keep_shared (default true) leaves the apps that run from a main checkout, since another worktree's stack may still be using them; pass false to stop those too.",
             "inputSchema": {"type": "object", "properties": {
                 "worktree": {"type": "string", "description": "Worktree id or label, such as \"PAYMENT-10138\". Case-insensitive."},
+                "apps": {"type": "array", "items": {"type": "string"}, "description": "Only these apps, by name or exact instance id. Required to stop detected services on a worktree with no saved stack."},
                 "keep_shared": {"type": "boolean", "description": "Leave the apps that run from a shared main checkout. Default true."}
             }, "required": ["worktree"]}
         },
@@ -366,6 +367,7 @@ struct StartStackArgs {
 #[derive(Deserialize, Default)]
 struct StopStackArgs {
     worktree: Option<String>,
+    apps: Option<Vec<String>>,
     keep_shared: Option<bool>,
 }
 
@@ -1020,14 +1022,19 @@ async fn stop_stack(hub: &Arc<Hub>, a: StopStackArgs) -> Out {
         Ok(stack) => stack,
         Err(e) => return bad(e),
     };
-    let stops = match crate::stack::stop(hub, &group.id, a.keep_shared.unwrap_or(true)).await {
+    let stops = match crate::stack::stop(hub, &group.id, a.keep_shared.unwrap_or(true), a.apps).await {
         Ok(stops) => stops,
         Err(e) => return bad(e),
     };
     let stopped = stops.iter().filter(|s| s.stopped).count();
     let mut text = format!("stack {}: stopped {stopped} app{}", group.label, if stopped == 1 { "" } else { "s" });
     for stop in &stops {
-        let shared = before.apps.iter().find(|a| a.instance == stop.instance).is_some_and(|a| a.shared);
+        let shared = before
+            .apps
+            .iter()
+            .chain(before.detected.iter())
+            .find(|a| a.instance == stop.instance)
+            .is_some_and(|a| a.shared);
         let what = match (stop.stopped, shared) {
             (true, _) => "stopped",
             (false, true) => "kept (shared main checkout)",
