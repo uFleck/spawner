@@ -64,6 +64,7 @@ pub struct Hub {
     stacks: Mutex<crate::stack::StoredStacks>,
     groups: Mutex<Option<Vec<Group>>>,
     scan_lock: tokio::sync::Mutex<()>,
+    pub(crate) providing_stack_checkout: tokio::sync::Mutex<()>,
     live: Mutex<HashMap<String, Live>>,
     logs: Mutex<VecDeque<LogLine>>,
     last_level: Mutex<HashMap<String, Level>>,
@@ -99,6 +100,7 @@ impl Hub {
             stacks: Mutex::new(crate::stack::StoredStacks::default()),
             groups: Mutex::new(None),
             scan_lock: tokio::sync::Mutex::new(()),
+            providing_stack_checkout: tokio::sync::Mutex::new(()),
             live: Mutex::new(HashMap::new()),
             logs: Mutex::new(VecDeque::new()),
             last_level: Mutex::new(HashMap::new()),
@@ -235,6 +237,17 @@ impl Hub {
 
     pub fn add_root(&self, path: &str, label: Option<String>) -> Result<Vec<Root>, String> {
         self.change_roots(|current| roots::add(current, path, label))
+    }
+
+    pub fn add_stack_checkout_root(&self, path: &str, label: String, workspace: String) -> Result<(), String> {
+        self.change_roots(|current| {
+            let mut next = roots::add(current, path, Some(label))?;
+            if let Some(root) = next.iter_mut().find(|root| roots::key(&root.path) == roots::key(path)) {
+                root.stack_checkout_for = Some(workspace);
+            }
+            Ok(next)
+        })?;
+        Ok(())
     }
 
     pub fn remove_root(&self, path: &str) -> Result<Vec<Root>, String> {
@@ -1116,7 +1129,7 @@ mod tests {
         let (hub, _seen) = collector();
         let app = cmd_app("job", AppMode::Task, "exit 0", &[]);
         let project = Project { id: "p".into(), repo: "r".into(), path: std::env::temp_dir().to_string_lossy().into_owned(), branch: None, apps: vec![app.clone()] };
-        hub.set_groups(vec![Group { id: "g".into(), label: "g".into(), root: None, root_id: "r".into(), root_path: "r".into(), main: false, projects: vec![project] }]);
+        hub.set_groups(vec![Group { id: "g".into(), label: "g".into(), root: None, root_id: "r".into(), root_path: "r".into(), stack_checkout_for: None, main: false, projects: vec![project] }]);
         hub.start_with("p", &app.id, false).unwrap();
         let id = instance_id("p", &app.id);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1156,7 +1169,7 @@ mod tests {
         let wt = tmp.path().join("dev/PAYMENT-7/shop");
         git(&shop, &["worktree", "add", "-q", "-b", "PAYMENT-7", &wt.to_string_lossy()]);
 
-        let hub = Hub::new(vec![Root { path: tmp.path().join("dev").to_string_lossy().into_owned(), label: None }], |_| {});
+        let hub = Hub::new(vec![Root { path: tmp.path().join("dev").to_string_lossy().into_owned(), label: None, stack_checkout_for: None }], |_| {});
         let groups = hub.rescan().await;
         let ids: Vec<_> = groups.iter().map(|g| g.id.as_str()).collect();
         assert_eq!(ids, ["PAYMENT-7", "main"]);
@@ -1401,6 +1414,7 @@ mod tests {
             root: None,
             root_id: "r".into(),
             root_path: "r".into(),
+            stack_checkout_for: None,
             main: false,
             projects: vec![project],
         }]);

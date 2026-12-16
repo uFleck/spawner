@@ -7,11 +7,13 @@ mod level;
 mod mcp;
 mod model;
 mod presets;
+mod provide_checkout;
 mod review;
 mod roots;
 mod runner;
 mod settings;
 mod stack;
+mod stack_checkout;
 mod watch;
 mod worktree;
 #[cfg(test)]
@@ -261,6 +263,18 @@ fn logs_since(hub: State<'_, Arc<Hub>>, since: u64) -> Vec<LogLine> {
 async fn stack(hub: State<'_, Arc<Hub>>, worktree: String) -> Result<stack::StackOut, String> {
     hub.ensure_scanned().await;
     stack::current(hub.inner(), &worktree)
+}
+
+#[tauri::command]
+async fn provide_stack_checkout(
+    app: AppHandle,
+    hub: State<'_, Arc<Hub>>,
+    worktree: String,
+    repo: String,
+    remote: Option<String>,
+) -> Result<stack::StackOut, String> {
+    let managed_dir = data_file(&app, "stack-checkouts").map_err(|e| e.to_string())?;
+    provide_checkout::provide(hub.inner(), &managed_dir, &worktree, &repo, remote.as_deref()).await
 }
 
 /// Saves a stack locally in Spawner for `worktree`, never in its checkout. With `reuseProjectId`, also saves it as
@@ -528,6 +542,7 @@ pub fn run() {
             stack,
             save_local_stack,
             write_stack,
+            provide_stack_checkout,
             set_port,
             free_port,
             start_stack,

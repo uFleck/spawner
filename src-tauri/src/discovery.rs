@@ -184,6 +184,7 @@ pub fn group_found(found: Vec<Found>, root: &Root) -> Vec<Group> {
                 root: None,
                 root_id: root_id.clone(),
                 root_path: root_path.clone(),
+                stack_checkout_for: root.stack_checkout_for.clone(),
                 main,
                 projects: vec![project],
             }),
@@ -392,7 +393,7 @@ mod tests {
     }
 
     fn root(path: &str) -> Root {
-        Root { path: path.into(), label: None }
+        Root { path: path.into(), label: None, stack_checkout_for: None }
     }
 
     fn grouped(found: Vec<Found>) -> Vec<Group> {
@@ -407,7 +408,7 @@ mod tests {
     fn without_task_worktrees_everything_goes_under_the_root() {
         let groups = group_found(
             vec![found("bill", "C:/dev/bill", "main", true), found("account", "C:/dev/account", "main", true), loose("scripts", "C:/dev/scripts")],
-            &Root { path: "C:/dev".into(), label: Some("Work".into()) },
+            &Root { path: "C:/dev".into(), label: Some("Work".into()), stack_checkout_for: None },
         );
         assert_eq!(groups.len(), 1);
         assert_eq!((groups[0].id.as_str(), groups[0].label.as_str(), groups[0].main), ("Work", "Work", false));
@@ -483,7 +484,7 @@ mod tests {
     }
 
     fn root_at(dir: &Path) -> Root {
-        Root { path: dir.to_string_lossy().into_owned(), label: None }
+        Root { path: dir.to_string_lossy().into_owned(), label: None, stack_checkout_for: None }
     }
 
     #[test]
@@ -517,7 +518,7 @@ mod tests {
         tmp.file("bill/src/Bill.csproj", WEB);
         git(&repo, &["init", "-q"]);
 
-        let groups = scan_roots(&[Root { path: repo.to_string_lossy().into_owned(), label: Some("Billing".into()) }]);
+        let groups = scan_roots(&[Root { path: repo.to_string_lossy().into_owned(), label: Some("Billing".into()), stack_checkout_for: None }]);
         assert_eq!(projects(&groups), [("Billing".to_string(), "bill".to_string())]);
         assert_eq!(groups[0].projects[0].apps[0].id, "src/Bill.csproj");
         assert!(groups[0].projects[0].path.ends_with("/bill"));
