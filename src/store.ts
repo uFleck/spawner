@@ -21,6 +21,7 @@ import {
   type ResolvedStack,
   type Root,
   type Settings,
+  type StackDefinition,
   type StateEvent,
 } from "./api";
 
@@ -650,16 +651,39 @@ export const actions = {
       set({ stackBusy: false });
     }
   },
-  /** Stops every stack app, main checkouts included: the user asked for this worktree to be down. */
-  async stopStack(id: string) {
+  /** Stops the stack's apps (or only `apps`), main checkouts included: the user asked for this worktree to be down. */
+  async stopStack(id: string, apps?: string[]) {
     if (snapshot.stackBusy) return;
     set({ stackBusy: true, stackError: null });
     try {
-      await api.stopStack(id, false);
+      await api.stopStack(id, false, apps);
       await refreshInstances();
       await loadStack(id, true);
     } catch (e) {
       set({ stackError: stackProblem(e) });
+    } finally {
+      set({ stackBusy: false });
+    }
+  },
+  /** Saves a stack on this Spawner; `reuseProjectId` also opts a repo's new worktrees into it. Returns why it failed. */
+  async saveLocalStack(id: string, definition: StackDefinition, reuseProjectId: string | null): Promise<string | null> {
+    if (snapshot.stackBusy) return "Another stack action is still running.";
+    set({ stackBusy: true, stackError: null });
+    try {
+      const stack = await api.saveLocalStack(id, definition, reuseProjectId);
+      set({
+        stacks: { ...snapshot.stacks, [id]: stack },
+        ...(snapshot.selectedWorktree === id ? { stack, stackFor: id } : {}),
+        stackError: null,
+      });
+      // A saved stack can change what other worktrees resolve (a repo's default or a cleared opt-in).
+      const others = Object.keys(snapshot.stacks).filter((key) => key !== id);
+      await Promise.all(others.map((key) => loadStack(key, true)));
+      return null;
+    } catch (e) {
+      const error = stackProblem(e);
+      set({ stackError: error });
+      return error;
     } finally {
       set({ stackBusy: false });
     }

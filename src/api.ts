@@ -48,14 +48,35 @@ export interface Root {
   label?: string;
 }
 
-/** The `spawner.stack.json` a worktree's stack came from. */
+/** Where a worktree's stack came from: a manifest in a repo, or a local stack saved by Spawner. */
 export interface StackSource {
-  /** The repo (`Project.repo`) whose checkout holds the file. */
+  /** Absent on legacy manifests, which are treated as `manifest`. */
+  kind?: "local" | "manifest";
+  /** Legacy manifest: the repo (`Project.repo`) whose checkout holds the file. */
+  repo?: string;
+  /** Legacy manifest: the absolute path of the file. */
+  file?: string;
+  /** Legacy manifest: whether git tracks the file. */
+  committed?: boolean;
+  /** The project whose repo opted into using this stack for new worktrees, if any. */
+  reuseProjectId?: string | null;
+  inherited?: boolean;
+}
+
+/** One raw editable entry of a stack definition. New entries name the app by its id. */
+export interface StackDefinitionApp {
   repo: string;
-  /** The absolute path of the file. */
-  file: string;
-  /** Whether git tracks the file, so every new worktree of the repo inherits it. */
-  committed: boolean;
+  app: string;
+  port?: number | null;
+  scheme?: string | null;
+  env?: Record<string, string>;
+}
+
+/** The raw editable stack behind a local or manifest source. */
+export interface StackDefinition {
+  name?: string | null;
+  apps: StackDefinitionApp[];
+  open?: string[];
 }
 
 /** An app resolved into a worktree's stack, with the port it will run on. */
@@ -97,11 +118,13 @@ export interface ResolvedStack {
   branch: string | null;
   name: string | null;
   source: StackSource | null;
-  /** App names the manifest wants opened in the browser once they run. */
+  /** The raw stack a saved or legacy source came from. */
+  definition?: StackDefinition | null;
+  /** App names the stack wants opened in the browser once they run. */
   open: string[];
   apps: StackApp[];
   missing: StackMissing[];
-  /** Only when `source` is null: the worktree's service apps, to offer as a manifest. */
+  /** Only when `source` is null: the worktree's service apps, to pick from. */
   detected: StackApp[];
 }
 
@@ -161,6 +184,7 @@ export interface Group {
   /** The scan folder this group came from. */
   rootId: string;
   rootPath: string;
+  stackCheckoutFor?: string;
   main: boolean;
   projects: Project[];
 }
@@ -315,18 +339,22 @@ export const api = {
   companionDrag: () => invoke<void>("companion_drag"),
   /** Stops showing an instance that ended in an error. */
   companionDismiss: (instanceId: string) => invoke<void>("companion_dismiss", { instance: instanceId }),
-  /** The worktree's resolved stack: its spawner.stack.json matched to this checkout's apps. */
+  /** The worktree's resolved stack: its local or manifest stack matched to this checkout's apps. */
   stack: (worktree: string) => invoke<ResolvedStack>("stack", { worktree }),
   /** Writes spawner.stack.json from the worktree's detected service apps; refuses when one is already there. */
   writeStack: (worktree: string, apps?: string[]) => invoke<ResolvedStack>("write_stack", { worktree, apps: apps ?? null }),
+  /** Saves a stack on this Spawner for the worktree, optionally making it the default for new worktrees of one repo. */
+  saveLocalStack: (worktree: string, definition: StackDefinition, reuseProjectId: string | null) =>
+    invoke<ResolvedStack>("save_local_stack", { worktree, definition, reuseProjectId }),
   /** Saves (or, with null, drops) this checkout's port for an app. Takes effect at the next start. */
   setPort: (projectId: string, appId: string, port: number | null) => invoke<void>("set_port", { projectId, appId, port }),
   /** The next port above `port` that nothing listens on and no app is assigned. */
   freePort: (port: number) => invoke<number>("free_port", { port }),
-  /** Starts the stack's service apps (or just `apps`) and waits for each to be running or failed. */
+  /** Starts the stack's service apps (or just `apps`: app names, or instance ids when there is no source). */
   startStack: (worktree: string, apps?: string[]) => invoke<StackRun[]>("start_stack", { worktree, apps: apps ?? null }),
-  /** Stops the stack's apps. `keepShared` leaves the ones running from the main checkout alone. */
-  stopStack: (worktree: string, keepShared = false) => invoke<StackStop[]>("stop_stack", { worktree, keepShared }),
+  /** Stops the stack's apps (or just `apps` by instance id/name). `keepShared` leaves main-checkout apps alone. */
+  stopStack: (worktree: string, keepShared = false, apps?: string[]) =>
+    invoke<StackStop[]>("stop_stack", { worktree, keepShared, apps: apps ?? null }),
   /** Every open PR of the scanned repos. Read-only, cached by the backend for 60 s. */
   openPrs: (force = false) => invoke<PrFeed>("open_prs", { force }),
   clearLogs: (instanceId?: string) => invoke<void>("clear_logs", { instance: instanceId ?? null }),

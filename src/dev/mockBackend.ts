@@ -17,7 +17,9 @@ import {
   type ResolvedStack,
   type Root,
   type StackApp,
+  type StackDefinition,
   type StackMissing,
+  type StackSource,
   type StackRun,
   type StateEvent,
 } from "../api";
@@ -279,10 +281,11 @@ export function installMock() {
   let seq = 1;
   let cb = 1;
 
-  /** The committed manifests, mutable because write_stack adds one. `?s=nostack` starts with none. */
-  const manifests: Record<string, Manifest> = SCENARIO === "nostack" ? {} : { ...MANIFESTS };
-  /** Manifest repos written by write_stack: on disk but not committed yet, so the card says so. */
-  const uncommitted = new Set<string>();
+  const manifests: Record<string, Manifest> = SCENARIO === "nostack" ? {} : MANIFESTS;
+  /** Stacks saved on this Spawner for one worktree, keyed by group id. */
+  const locals = new Map<string, { definition: StackDefinition; reuseProjectId: string | null; anchorRepo: string | null }>();
+  /** Repo defaults opted into from a saved local stack, keyed by repo; `owner` is the worktree that set it. */
+  const localDefaults = new Map<string, { definition: StackDefinition; owner: string }>();
   /** Port overrides Spawner keeps per checkout, never committed. Keyed `projectId::appId`. */
   const overrides = new Map<string, number>();
   /** Kinds Spawner can hand a port to at start; the rest run on whatever their own config says. */
@@ -438,20 +441,31 @@ export function installMock() {
   const findGroup = (id: string) => allGroups().find((g) => g.id === id);
   const lower = (s: string) => s.toLowerCase();
   const instanceOf = (p: Project, a: AppDef) => `${p.id}::${a.id}`;
+  const withoutExt = (id: string) => id.replace(/\.[^.]+$/, "");
 
-  /** A manifest names an app by name, by id, or by the id without its extension. */
+  /** A definition names an app by name, by id, or by the id without its extension. */
   function findApp(project: Project, name: string): AppDef | undefined {
     const want = lower(name);
     return (
       project.apps.find((a) => lower(a.name) === want) ??
       project.apps.find((a) => lower(a.id) === want) ??
-      project.apps.find((a) => lower(a.id.replace(/\.[^.]+$/, "")) === want)
+      project.apps.find((a) => lower(withoutExt(a.id)) === want)
     );
   }
 
-  /** The worktree's own checkout of a repo, else the main one (which is then shared with every worktree). */
-  const projectOf = (group: Group, repo: string) =>
-    group.projects.find((p) => p.repo === repo) ?? mainProjects().find((p) => p.repo === repo);
+  /** The worktree's own checkout of a repo, else the same repo's main checkout at app level. */
+  function resolveEntry(group: Group, repo: string, wanted: string): { project: Project; app: AppDef } | null {
+    const own = group.projects.find((p) => lower(p.repo) === lower(repo)) ?? mainProjects().find((p) => lower(p.repo) === lower(repo));
+    if (!own) return null;
+    const ownApp = findApp(own, wanted);
+    if (ownApp) return { project: own, app: ownApp };
+    const main = mainProjects().find((p) => lower(p.repo) === lower(repo));
+    if (main && main.id !== own.id) {
+      const app = findApp(main, wanted);
+      if (app) return { project: main, app };
+    }
+    return null;
+  }
 
   function stackApp(
     group: Group,
@@ -460,7 +474,7 @@ export function installMock() {
     manPort: number | undefined,
     scheme: string,
     envSpec: Record<string, string>,
-    known: { name: string; port: number | null }[],
+    known: { name: string; id: string; port: number | null }[],
   ): StackApp {
     const instance = instanceOf(project, app);
     const own = group.projects.some((p) => p.id === project.id);
@@ -468,11 +482,14 @@ export function installMock() {
     const port = override ?? manPort ?? app.port ?? null;
     const portSource: StackApp["portSource"] =
       override != null ? "worktree" : manPort != null ? "repo" : app.port != null ? "detected" : "none";
-    /** `{port}` is this app's port, `{port:Other}` another stack app's, `{cwd}` the checkout. */
+    /** `{port}` is this app's port, `{port:Other}` another stack app's (by name or id), `{cwd}` the checkout. */
     const fill = (raw: string) =>
       raw
         .replace(/\{port:([^}]+)\}/g, (whole, name: string) => {
-          const hit = known.find((k) => lower(k.name) === lower(name.trim()));
+          const want = lower(name.trim());
+          const hit = known.find(
+            (k) => lower(k.name) === want || lower(k.id) === want || lower(withoutExt(k.id)) === want,
+          );
           return hit?.port != null ? String(hit.port) : whole;
         })
         .replace(/\{port\}/g, port != null ? String(port) : "{port}")
@@ -502,38 +519,88 @@ export function installMock() {
       p.apps.filter((a) => a.mode === "service").map((a) => stackApp(group, p, a, undefined, "http", {}, [])),
     );
 
-  /** Walks the worktree's repos in order; the first committed manifest wins, as the backend does. */
-  function resolveStack(group: Group): ResolvedStack {
-    const branch = group.projects.find((p) => p.branch)?.branch ?? null;
-    const base = { worktree: group.id, label: group.label, branch };
-    const repo = group.projects.map((p) => p.repo).find((r) => manifests[r]);
-    if (!repo) return { ...base, name: null, source: null, open: [], apps: [], missing: [], detected: detectedOf(group) };
-    const manifest = manifests[repo];
+  /** Resolves raw definition entries against the worktree's checkouts, else the main ones. */
+  function resolveDefinition(
+    group: Group,
+    definition: StackDefinition,
+  ): { apps: StackApp[]; missing: StackMissing[] } {
+    const resolved = definition.apps.map((entry) => {
+      const hit = resolveEntry(group, entry.repo, entry.app);
+      return { entry, project: hit?.project ?? null, app: hit?.app ?? null };
+    });
     // Ports first: an app's env can point at another app's port.
-    const known = manifest.apps.flatMap((e) => {
-      const project = projectOf(group, e.repo);
-      const app = project && findApp(project, e.app);
+    const known = resolved.flatMap(({ entry, project, app }) => {
       if (!project || !app) return [];
       const instance = instanceOf(project, app);
-      return [{ name: app.name, port: overrides.get(instance) ?? e.port ?? app.port ?? null }];
+      return [{ name: app.name, id: app.id, port: overrides.get(instance) ?? entry.port ?? app.port ?? null }];
     });
     const apps: StackApp[] = [];
     const missing: StackMissing[] = [];
-    for (const e of manifest.apps) {
-      const project = projectOf(group, e.repo);
-      const app = project && findApp(project, e.app);
+    for (const { entry, project, app } of resolved) {
       if (!project || !app) {
-        missing.push({ repo: e.repo, app: e.app });
+        missing.push({ repo: entry.repo, app: entry.app });
         continue;
       }
-      apps.push(stackApp(group, project, app, e.port, e.scheme ?? "http", e.env ?? {}, known));
+      apps.push(
+        stackApp(group, project, app, entry.port ?? undefined, entry.scheme ?? "http", entry.env ?? {}, known),
+      );
     }
+    return { apps, missing };
+  }
+
+  /** A worktree's stack: its own local copy, else an opted-in repo default, else the first manifest in its repos. */
+  function resolveStack(group: Group): ResolvedStack {
+    const branch = group.projects.find((p) => p.branch)?.branch ?? null;
+    const base = { worktree: group.id, label: group.label, branch };
+    let local = locals.get(group.id);
+    if (!local) {
+      const inherited = group.projects.find((p) => localDefaults.has(p.repo));
+      if (inherited) {
+        local = {
+          definition: localDefaults.get(inherited.repo)!.definition,
+          reuseProjectId: inherited.id,
+          anchorRepo: inherited.repo,
+        };
+      }
+    }
+    if (local) {
+      const definition = structuredClone(local.definition);
+      const { apps, missing } = resolveDefinition(group, definition);
+      const source: StackSource = {
+        kind: "local",
+        ...(local.anchorRepo ? { repo: local.anchorRepo } : {}),
+        reuseProjectId: local.reuseProjectId,
+      };
+      return {
+        ...base,
+        name: definition.name ?? null,
+        source,
+        definition,
+        open: definition.open ?? [],
+        apps,
+        missing,
+        detected: [],
+      };
+    }
+    const repo = group.projects.map((p) => p.repo).find((r) => manifests[r]);
+    if (!repo)
+      return { ...base, name: null, source: null, open: [], apps: [], missing: [], detected: detectedOf(group) };
+    const manifest = manifests[repo];
+    const definition = structuredClone(manifest);
+    const { apps, missing } = resolveDefinition(group, definition);
     const own = group.projects.find((p) => p.repo === repo);
     return {
       ...base,
-      name: manifest.name,
-      source: { repo, file: `${own?.path ?? repo}/spawner.stack.json`, committed: !uncommitted.has(repo) },
-      open: manifest.open,
+      name: manifest.name ?? null,
+      source: {
+        kind: "manifest",
+        repo,
+        file: `${own?.path ?? repo}/spawner.stack.json`,
+        committed: true,
+        reuseProjectId: null,
+      },
+      definition,
+      open: definition.open ?? [],
       apps,
       missing,
       detected: [],
@@ -568,14 +635,7 @@ export function installMock() {
     return port;
   }
 
-  /** One straight from the command layer: the app moves building -> running, or fails on its port. */
-  async function startStack(a: Record<string, unknown>): Promise<StackRun[]> {
-    const group = findGroup(String(a.worktree ?? ""));
-    if (!group) throw new Error("unknown worktree");
-    const stack = resolveStack(group);
-    if (!stack.source) throw new Error("no spawner.stack.json: use write_stack or add one");
-    const only = (a.apps as string[] | null | undefined) ?? null;
-    const selected = stack.apps.filter((x) => x.mode === "service" && (!only || only.includes(x.app)));
+  async function runStackApps(selected: StackApp[]): Promise<StackRun[]> {
     // Every app at once, like the backend: one app's failure never holds the others back.
     return Promise.all(
       selected.map(async (x): Promise<StackRun> => {
@@ -601,14 +661,37 @@ export function installMock() {
     );
   }
 
+  /** One straight from the command layer: the app moves building -> running, or fails on its port. */
+  async function startStack(a: Record<string, unknown>): Promise<StackRun[]> {
+    const group = findGroup(String(a.worktree ?? ""));
+    if (!group) throw new Error("unknown worktree");
+    const stack = resolveStack(group);
+    const only = (a.apps as string[] | null | undefined) ?? null;
+    const matches = (x: StackApp) => only != null && (only.includes(x.instance) || only.includes(x.app));
+    // Without a source, `apps` are the selected instance ids picked on the no-stack card.
+    if (!stack.source) {
+      const selected = stack.detected.filter((x) => x.mode === "service" && (only == null || matches(x)));
+      if (!only || !selected.length) throw new Error("pick at least one app to run");
+      return runStackApps(selected);
+    }
+    const selected = stack.apps.filter((x) => x.mode === "service" && (only == null || matches(x)));
+    return runStackApps(selected);
+  }
+
   async function stopStack(a: Record<string, unknown>) {
     const group = findGroup(String(a.worktree ?? ""));
     if (!group) throw new Error("unknown worktree");
     const keepShared = a.keepShared !== false;
     const stack = resolveStack(group);
+    const only = (a.apps as string[] | null | undefined) ?? null;
+    const pool = stack.source ? stack.apps : stack.detected;
+    if (!stack.source && !only?.length) throw new Error("pick at least one app to stop");
+    const targets = only
+      ? pool.filter((x) => only.includes(x.instance) || only.includes(x.app))
+      : pool;
     // The UI passes keepShared = false, so this worktree really goes down; MCP may keep the shared main checkouts up.
     return Promise.all(
-      stack.apps.map(async (x) => {
+      targets.map(async (x) => {
         const stopped = isActive(states[x.instance]) && !(keepShared && x.shared);
         if (stopped) await stop(x.instance);
         return { app: x.app, instance: x.instance, stopped };
@@ -708,21 +791,43 @@ export function installMock() {
       if (!group) throw new Error("unknown worktree");
       return resolveStack(group);
     },
-    write_stack: async (a) => {
-      await sleep(500);
+    write_stack: (a) => {
       const group = findGroup(String(a.worktree ?? ""));
       if (!group) throw new Error("unknown worktree");
-      const repo = group.projects.map((p) => p.repo).find((r) => !manifests[r]);
-      if (!repo) throw new Error("spawner.stack.json already exists in this worktree");
-      const wanted = Array.isArray(a.apps) ? new Set((a.apps as string[]).map((n) => n.toLowerCase())) : null;
-      const detected = resolveStack(group).detected.filter((d) => !wanted || wanted.has(d.app.toLowerCase()));
-      if (!detected.length) throw new Error("no service app to put in a stack");
-      manifests[repo] = {
-        name: repo[0].toUpperCase() + repo.slice(1),
-        apps: detected.map((d) => ({ repo: d.repo, app: d.app, ...(d.port != null ? { port: d.port } : {}) })),
-        open: detected.filter((d) => d.port != null).slice(0, 1).map((d) => d.app),
-      };
-      uncommitted.add(repo);
+      const names = a.apps as string[] | null;
+      const apps = resolveStack(group).detected.filter((app) => !names || names.includes(app.app))
+        .map((app) => ({ repo: app.repo, app: app.appId }));
+      return commands.save_local_stack({ worktree: group.id, definition: { apps }, reuseProjectId: null });
+    },
+    save_local_stack: async (a) => {
+      await sleep(350);
+      const group = findGroup(String(a.worktree ?? ""));
+      if (!group) throw new Error("unknown worktree");
+      const definition = structuredClone(a.definition as StackDefinition);
+      if (!definition?.apps?.length) throw new Error("pick at least one app to save");
+      if (definition.apps.some((entry) => !entry.repo || !entry.app))
+        throw new Error("each stack app needs a repo and an app id");
+      const wantedReuse = a.reuseProjectId == null ? null : String(a.reuseProjectId);
+      const previous = locals.get(group.id);
+      let reuseProjectId: string | null = null;
+      let anchorRepo: string | null = null;
+      if (wantedReuse) {
+        const project = group.projects.find((p) => p.id === wantedReuse);
+        if (!project) throw new Error("choose an app from this worktree to reuse across new worktrees");
+        reuseProjectId = project.id;
+        anchorRepo = project.repo;
+      }
+      if (
+        previous?.anchorRepo &&
+        previous.anchorRepo !== anchorRepo &&
+        localDefaults.get(previous.anchorRepo)?.owner === group.id
+      ) {
+        localDefaults.delete(previous.anchorRepo);
+      }
+      if (reuseProjectId && anchorRepo) {
+        localDefaults.set(anchorRepo, { definition, owner: group.id });
+      }
+      locals.set(group.id, { definition, reuseProjectId, anchorRepo });
       return resolveStack(group);
     },
     set_port: (a) => {
